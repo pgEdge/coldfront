@@ -229,6 +229,22 @@ SELECT public.jdocs_same($q$SELECT id FROM %1$s WHERE doc = jsonb_build_object('
        public.jdocs_same($q$SELECT id FROM %1$s WHERE doc = jsonb_build_object('k', 9, 't', 'x', 'k', 1) ORDER BY id$q$) AS built_duplicate_key,
        public.jdocs_same($q$SELECT id FROM %1$s WHERE id <= 2 AND jsonb_build_object('aa', 1, 'b', 2) = '{"aa": 1, "b": 2}'
                              ORDER BY id$q$) AS built_key_length_order;
+-- Constant keys of another type than text are constants too.
+SELECT public.jdocs_same($q$SELECT id FROM %1$s WHERE id <= 2 AND jsonb_build_object('b'::varchar, 1, true, 2, 7, 3) = '{"7": 3, "b": 1, "true": 2}'
+                             ORDER BY id$q$) AS built_typed_keys;
+-- DuckDB holds the keys of some objects in the order written, where jsonb sorts
+-- them, so such an object never matches an equal document. A comparison with one
+-- is refused: text cast to jsonb, and jsonb_build_object with several pairs and a
+-- key that is not a constant, in =, an IN list, IN (SELECT ...) and a simple CASE;
+-- and the same text built with concat.
+SELECT id FROM public.jdocs WHERE doc = ('{"t": "x", "k": ' || id || '}')::jsonb;
+SELECT id FROM public.jdocs WHERE jsonb_build_object(name, 1, 'a', 2) = '{"a": 2, "b": 1}';
+SELECT id FROM public.jdocs WHERE doc = jsonb_build_object('t', 'x', 'k' || '', 1);
+SELECT id FROM public.jdocs WHERE ('{"t": "x", "k": ' || id || '}')::jsonb IN ('{"k": 1, "t": "x"}', '[1]');
+SELECT id FROM public.jdocs WHERE doc IN (SELECT ('{"t": "x", "k": ' || id || '}')::jsonb FROM public.jdocs WHERE id = 1);
+SELECT CASE ('{"t": "x", "k": ' || id || '}')::jsonb WHEN '{"k": 1, "t": "x"}' THEN 'match' ELSE 'no' END
+  FROM public.jdocs WHERE id = 1;
+SELECT id FROM public.jdocs WHERE concat('{'::text, '"t": "x", "k": ' || id || '}')::jsonb = doc;
 -- A repeated key whose earlier value is not a constant is refused: PostgreSQL
 -- evaluates that value and keeps the last one, and DuckDB would keep both.
 SELECT jsonb_build_object('k', name::int, 'k', 1) FROM public.jdocs WHERE id = 1;

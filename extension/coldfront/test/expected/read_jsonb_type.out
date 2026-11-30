@@ -377,6 +377,41 @@ SELECT public.jdocs_same($q$SELECT id FROM %1$s WHERE doc = jsonb_build_object('
  t                    | t                   | t
 (1 row)
 
+-- Constant keys of another type than text are constants too.
+SELECT public.jdocs_same($q$SELECT id FROM %1$s WHERE id <= 2 AND jsonb_build_object('b'::varchar, 1, true, 2, 7, 3) = '{"7": 3, "b": 1, "true": 2}'
+                             ORDER BY id$q$) AS built_typed_keys;
+ built_typed_keys 
+------------------
+ t
+(1 row)
+
+-- DuckDB holds the keys of some objects in the order written, where jsonb sorts
+-- them, so such an object never matches an equal document. A comparison with one
+-- is refused: text cast to jsonb, and jsonb_build_object with several pairs and a
+-- key that is not a constant, in =, an IN list, IN (SELECT ...) and a simple CASE;
+-- and the same text built with concat.
+SELECT id FROM public.jdocs WHERE doc = ('{"t": "x", "k": ' || id || '}')::jsonb;
+ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
+SELECT id FROM public.jdocs WHERE jsonb_build_object(name, 1, 'a', 2) = '{"a": 2, "b": 1}';
+ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
+SELECT id FROM public.jdocs WHERE doc = jsonb_build_object('t', 'x', 'k' || '', 1);
+ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
+SELECT id FROM public.jdocs WHERE ('{"t": "x", "k": ' || id || '}')::jsonb IN ('{"k": 1, "t": "x"}', '[1]');
+ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
+SELECT id FROM public.jdocs WHERE doc IN (SELECT ('{"t": "x", "k": ' || id || '}')::jsonb FROM public.jdocs WHERE id = 1);
+ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
+SELECT CASE ('{"t": "x", "k": ' || id || '}')::jsonb WHEN '{"k": 1, "t": "x"}' THEN 'match' ELSE 'no' END
+  FROM public.jdocs WHERE id = 1;
+ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
+SELECT id FROM public.jdocs WHERE concat('{'::text, '"t": "x", "k": ' || id || '}')::jsonb = doc;
+ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
 -- A repeated key whose earlier value is not a constant is refused: PostgreSQL
 -- evaluates that value and keeps the last one, and DuckDB would keep both.
 SELECT jsonb_build_object('k', name::int, 'k', 1) FROM public.jdocs WHERE id = 1;

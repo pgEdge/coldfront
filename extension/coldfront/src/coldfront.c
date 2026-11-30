@@ -1644,10 +1644,76 @@ cf_jsonb_rendered(Node *e, List *qs)
     }
 }
 
-/* An operand in the form a jsonb comparison takes: x::text, or DuckDB's json(x). */
+/* True if n is the text constant s. */
+static bool
+cf_is_text_const(Node *n, const char *s)
+{
+    Const *c = (Const *) n;
+
+    return IsA(n, Const) && c->consttype == TEXTOID && !c->constisnull &&
+           strcmp(TextDatumGetCString(c->constvalue), s) == 0;  /* nosemgrep */
+}
+
+/* True for a jsonb operand whose object keys DuckDB holds in the order written,
+ * where jsonb sorts them: text or json cast to jsonb, and a jsonb_build_object of
+ * several pairs with a key that is not a constant. The operand is as the read
+ * rewrite leaves it, and three of the rewrite's own casts to jsonb keep their
+ * keys: of a function's json result (#>, jsonb_agg), of NULLIF, and of a built
+ * object (cf_json_object), concat('{', …, '}') with each key to_json(k)::text.
+ * cf_jsonb_key_order sorts the keys that are constants, and k is then a constant,
+ * alone or under the one cast to text that cf_json_key gives it. */
+static bool
+cf_jsonb_keys_as_written(Node *x)
+{
+    CoerceViaIO *c = (CoerceViaIO *) x;
+    FuncExpr    *cat;
+
+    if (!IsA(x, CoerceViaIO) || c->resulttype != JSONBOID || IsA(c->arg, NullIfExpr))
+        return false;
+    if (exprType((Node *) c->arg) == JSONOID)
+        return !IsA(c->arg, FuncExpr) && !IsA(c->arg, CoalesceExpr);
+    cat = (FuncExpr *) c->arg;
+    cf_resolve_json_builder_oids();
+    if (!IsA(cat, FuncExpr) || cat->funcid != cf_concat_oid || cat->args == NIL ||
+        !cf_is_text_const(linitial(cat->args), "{") || !cf_is_text_const(llast(cat->args), "}"))
+        return true;
+    for (int i = 1; i + 1 < list_length(cat->args); i += 4)
+    {
+        CoerceViaIO *key = (CoerceViaIO *) list_nth(cat->args, i);
+        FuncExpr    *f   = IsA(key, CoerceViaIO) ? (FuncExpr *) key->arg : NULL;
+        Node        *k;
+
+        if (f == NULL || !IsA(f, FuncExpr) || f->funcid != cf_to_json_oid || f->args == NIL)
+            return true;
+        k = linitial(f->args);
+        if (IsA(k, RelabelType))
+            k = (Node *) ((RelabelType *) k)->arg;
+        else if (IsA(k, CoerceViaIO))
+            k = (Node *) ((CoerceViaIO *) k)->arg;
+        else if (IsA(k, FuncExpr) && ((FuncExpr *) k)->funcformat != COERCE_EXPLICIT_CALL &&
+                 list_length(((FuncExpr *) k)->args) == 1)
+            k = linitial(((FuncExpr *) k)->args);
+        if (list_length(cat->args) > 5 && !IsA(k, Const))
+            return true;
+    }
+    return false;
+}
+
+/* An operand in the form a jsonb comparison takes: x::text, or DuckDB's json(x).
+ * json() keeps an object's keys in the order it finds them, so an operand with
+ * its keys in the order written (cf_jsonb_keys_as_written) is refused. */
 static Node *
 cf_jsonb_operand(Node *x, bool as_text)
 {
+    if (!as_text && cf_jsonb_keys_as_written(x))
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object "
+                        "with a key that is not a constant, is not supported on a tiered or "
+                        "decoupled view"),
+                 errhint("This statement runs in DuckDB, which keeps the keys of such an object in "
+                         "the order written, where jsonb sorts them, so the object would not match "
+                         "an equal document.")));
     return as_text ? cf_cast_via_io(x, TEXTOID) : cf_duck_call("json", list_make1(x));
 }
 

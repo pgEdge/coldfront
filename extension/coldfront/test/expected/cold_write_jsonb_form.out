@@ -196,6 +196,19 @@ ERROR:  coldfront: || on a jsonb value is not supported on a tiered or decoupled
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND ARRAY[data] = ARRAY['{}'::jsonb];
 ERROR:  coldfront: = on an array or a row that holds jsonb is not supported on a tiered or decoupled view
 HINT:  This statement runs in DuckDB, which compares the jsonb they hold by its text. Compare the jsonb values one by one.
+-- A comparison with text cast to jsonb is refused too, and an object built from
+-- constant keys is compared with its keys in jsonb's order.
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = note::jsonb;
+ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
+EXPLAIN (COSTS OFF, VERBOSE)
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = jsonb_build_object('b', 1, 'a', 2);
+                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Result
+   Output: _exec_iceberg_with_claim('ice.default.events'::text, 'DELETE FROM ice.default.events   WHERE ((ts < ''2019-01-01 00:00:00+00''::timestamptz) AND (("json"((data)::json))::text = ("json"(((concat(''{''::text, (to_json((''a'')::text))::text, '':''::text, COALESCE((to_json(2))::text, ''null''::text), '',''::text, (to_json((''b'')::text))::text, '':''::text, COALESCE((to_json(1))::text, ''null''::text), ''}''::text))::json)::json))::text))'::text)
+(2 rows)
+
 -- The DuckDB statement names pg_duckdb's functions as DuckDB knows them,
 -- whatever the session's search_path.
 SET search_path = pg_catalog;
