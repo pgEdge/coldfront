@@ -110,10 +110,10 @@ EXPLAIN (COSTS OFF, VERBOSE)
 UPDATE public.events
 SET j = (SELECT jsonb_build_object('all', jsonb_agg(k ORDER BY k))::json FROM public.src)
 WHERE ts < '2019-01-01'::timestamptz;
-                                                                                                                                                                                                   QUERY PLAN                                                                                                                                                                                                   
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                                                                                                  QUERY PLAN                                                                                                                                                                                                  
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Result
-   Output: _exec_iceberg_with_claim('ice.default.events'::text, 'UPDATE ice.default.events events SET j = ( SELECT ((concat(''{''::text, (to_json((''all'')::text))::text, '':''::text, COALESCE(((to_json(array_agg(src.k ORDER BY src.k)))::json)::text, ''null''::text), ''}''::text))::json)::json AS json_build_object            FROM src)   WHERE (ts < ''2019-01-01 00:00:00+00''::timestamptz)'::text)
+   Output: _exec_iceberg_with_claim('ice.default.events'::text, 'UPDATE ice.default.events events SET j = ( SELECT ((concat(''{''::text, (to_json(''all''::text))::text, '':''::text, COALESCE(((to_json(array_agg(src.k ORDER BY src.k)))::json)::text, ''null''::text), ''}''::text))::json)::json AS json_build_object            FROM src)   WHERE (ts < ''2019-01-01 00:00:00+00''::timestamptz)'::text)
 (2 rows)
 
 -- (A6) A hot-tier UPDATE is plain PostgreSQL DML: jsonb_agg stays, and the
@@ -151,10 +151,10 @@ EXPLAIN (COSTS OFF, VERBOSE)
 UPDATE public.events
 SET j = (SELECT jsonb_agg(jsonb_build_object('k', k) ->> 'k' ORDER BY k)::json FROM public.src)
 WHERE ts < '2019-01-01'::timestamptz;
-                                                                                                                                                                                                           QUERY PLAN                                                                                                                                                                                                           
---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                                                                                                          QUERY PLAN                                                                                                                                                                                                          
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Result
-   Output: _exec_iceberg_with_claim('ice.default.events'::text, 'UPDATE ice.default.events events SET j = ( SELECT ((to_json(array_agg(((concat(''{''::text, (to_json((''k'')::text))::text, '':''::text, COALESCE((to_json(src.k))::text, ''null''::text), ''}''::text))::json ->> ''k''::text) ORDER BY src.k)))::json)::json AS json_agg            FROM src)   WHERE (ts < ''2019-01-01 00:00:00+00''::timestamptz)'::text)
+   Output: _exec_iceberg_with_claim('ice.default.events'::text, 'UPDATE ice.default.events events SET j = ( SELECT ((to_json(array_agg(((concat(''{''::text, (to_json(''k''::text))::text, '':''::text, COALESCE((to_json(src.k))::text, ''null''::text), ''}''::text))::json ->> ''k''::text) ORDER BY src.k)))::json)::json AS json_agg            FROM src)   WHERE (ts < ''2019-01-01 00:00:00+00''::timestamptz)'::text)
 (2 rows)
 
 -- (B) Parity against the live DuckDB: the target is accepted (ordered and not),

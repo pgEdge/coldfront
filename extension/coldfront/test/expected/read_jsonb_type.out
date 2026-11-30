@@ -430,18 +430,40 @@ SELECT public.jdocs_same($q$SELECT id FROM %1$s WHERE id <= 2 AND jsonb_build_ob
  t
 (1 row)
 
+-- A key that is a cast of a constant, or an expression of constants, is a
+-- constant too.
+SELECT public.jdocs_same($q$SELECT id FROM %1$s WHERE doc = jsonb_build_object('t', 'x', 'k'::varchar::text, 1) ORDER BY id$q$) AS built_cast_key,
+       public.jdocs_same($q$SELECT id FROM %1$s WHERE doc = jsonb_build_object('t', 'x', 'k' || '', 1) ORDER BY id$q$) AS built_folded_key;
+ built_cast_key | built_folded_key 
+----------------+------------------
+ t              | t
+(1 row)
+
 -- DuckDB holds the keys of some objects in the order written, where jsonb sorts
 -- them, so such an object never matches an equal document. A comparison with one
 -- is refused: text cast to jsonb, and jsonb_build_object with several pairs and a
--- key that is not a constant, in =, an IN list, IN (SELECT ...) and a simple CASE;
--- and the same text built with concat.
+-- key that is not a constant, in =, an IN list, IN (SELECT ...) and a simple CASE,
+-- and as a result of COALESCE or CASE; and the same text built with concat, also
+-- in the form of a built object.
 SELECT id FROM public.jdocs WHERE doc = ('{"t": "x", "k": ' || id || '}')::jsonb;
 ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
 HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
 SELECT id FROM public.jdocs WHERE jsonb_build_object(name, 1, 'a', 2) = '{"a": 2, "b": 1}';
 ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
 HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
-SELECT id FROM public.jdocs WHERE doc = jsonb_build_object('t', 'x', 'k' || '', 1);
+SELECT id FROM public.jdocs WHERE doc = COALESCE(('{"t": "x", "k": ' || id || '}')::jsonb, '{}');
+ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
+SELECT id FROM public.jdocs WHERE doc = CASE WHEN id = 1 THEN ('{"t": "x", "k": ' || id || '}')::jsonb ELSE doc END;
+ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
+SELECT id FROM public.jdocs
+ WHERE doc = concat('{'::text, to_json('t'::text)::text, ':'::text, '"x","k":' || id, '}'::text)::jsonb;
+ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
+SELECT id FROM public.jdocs
+ WHERE doc = concat('{'::text, to_json('t'::text)::text, ':'::text, COALESCE(to_json('x'::text)::text, 'null'::text), ','::text,
+                    to_json('k'::text)::text, ':'::text, COALESCE(to_json(id)::text, 'null'::text), '}'::text)::jsonb;
 ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
 HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
 SELECT id FROM public.jdocs WHERE ('{"t": "x", "k": ' || id || '}')::jsonb IN ('{"k": 1, "t": "x"}', '[1]');
@@ -539,6 +561,22 @@ SELECT name, generic_plans, custom_plans FROM pg_prepared_statements WHERE name 
 
 DEALLOCATE by_doc;
 DEALLOCATE by_doc_heap;
+-- An object of one pair has one key order, so its key takes a bound parameter.
+PREPARE by_key(jsonb, int) AS
+  SELECT COALESCE(string_agg(id::text, ',' ORDER BY id), 'none') AS v FROM public.jdocs WHERE jsonb_build_object($2, id) = $1;
+PREPARE by_key_heap(jsonb, int) AS
+  SELECT COALESCE(string_agg(id::text, ',' ORDER BY id), 'none') AS h FROM public._jdocs WHERE jsonb_build_object($2, id) = $1;
+EXECUTE by_key('{"5": 2}', 5) \gset
+EXECUTE by_key_heap('{"5": 2}', 5) \gset
+SELECT :'v' = :'h' AS built_parameter_key, :'h' AS heap_rows;
+ built_parameter_key | heap_rows 
+---------------------+-----------
+ t                   | 2
+(1 row)
+
+\unset v
+DEALLOCATE by_key;
+DEALLOCATE by_key_heap;
 -- pg_duckdb (c04e6a2) alone cannot take a jsonb parameter, which is why coldfront
 -- folds one into the read (param_needs_value_walker) and plans each execution
 -- from its value. The statement fails for as long as that is needed.

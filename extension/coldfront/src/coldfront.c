@@ -1146,10 +1146,11 @@ cf_json_key(Node *k)
 }
 
 /* The arguments of a jsonb_build_object call as jsonb keeps the pairs, when every
- * key is a constant; otherwise the arguments as given. jsonb itself builds the
- * object of each key and its position, which gives its key order and the last of
- * a repeated key. NIL for a repeated key whose dropped value is not a constant:
- * PostgreSQL evaluates that value, and the object DuckDB builds would keep it. */
+ * key folds to a constant; otherwise the arguments as given. jsonb itself builds
+ * the object of each key and its position, which gives its key order, the last of
+ * a repeated key, and each key's text, which replaces the key. NIL for a repeated
+ * key whose dropped value is not a constant: PostgreSQL evaluates that value, and
+ * the object DuckDB builds would keep it. */
 static List *
 cf_jsonb_key_order(List *args)
 {
@@ -1158,6 +1159,7 @@ cf_jsonb_key_order(List *args)
     bool              *nulls = palloc0(n * sizeof(bool));
     Oid               *types = palloc(n * sizeof(Oid));
     List              *out = NIL;
+    Node              *key = NULL;
     JsonbIterator     *it;
     JsonbValue         v;
     JsonbIteratorToken tok;
@@ -1166,7 +1168,7 @@ cf_jsonb_key_order(List *args)
         return args;
     for (i = 0; i < n; i += 2)
     {
-        Const *k = (Const *) list_nth(args, i);
+        Const *k = (Const *) eval_const_expressions(NULL, list_nth(args, i));
 
         if (!IsA(k, Const) || k->constisnull)
             return args;
@@ -1177,10 +1179,12 @@ cf_jsonb_key_order(List *args)
     }
     it = JsonbIteratorInit(&DatumGetJsonbP(jsonb_build_object_worker(n, vals, nulls, types, false, false))->root);
     while ((tok = JsonbIteratorNext(&it, &v, true)) != WJB_DONE)
-        if (tok == WJB_VALUE)
+        if (tok == WJB_KEY)
+            key = cf_text_const(pnstrdup(v.val.string.val, v.val.string.len));
+        else if (tok == WJB_VALUE)
         {
             i   = DatumGetInt32(DirectFunctionCall1(numeric_int4, NumericGetDatum(v.val.numeric)));
-            out = lappend(lappend(out, list_nth(args, i)), list_nth(args, i + 1));
+            out = lappend(lappend(out, key), list_nth(args, i + 1));
         }
     for (i = 1; i < n; i += 2)
         if (!IsA(list_nth(args, i), Const) && !list_member_ptr(out, list_nth(args, i)))
@@ -1654,49 +1658,85 @@ cf_is_text_const(Node *n, const char *s)
            strcmp(TextDatumGetCString(c->constvalue), s) == 0;  /* nosemgrep */
 }
 
+/* True if n is the text of an object whose keys are in jsonb's order, as
+ * cf_json_object builds it: concat('{', key, ':', value, ',', …, '}'), each key
+ * to_json(k)::text and each value COALESCE(j::text, 'null') with j of a JSON type,
+ * which hold one JSON value each. One pair has one order; the keys of several are
+ * in jsonb's order when they are text constants that cf_jsonb_key_order returns
+ * as they are. */
+static bool
+cf_is_sorted_object(Node *n)
+{
+    FuncExpr *cat = (FuncExpr *) n;
+    List     *pairs = NIL;
+    int       len;
+
+    cf_resolve_json_builder_oids();
+    if (!IsA(cat, FuncExpr) || cat->funcid != cf_concat_oid)
+        return false;
+    len = list_length(cat->args);
+    if ((len != 2 && len % 4 != 1) || !cf_is_text_const(linitial(cat->args), "{") ||
+        !cf_is_text_const(llast(cat->args), "}"))
+        return false;
+    for (int i = 1; i + 1 < len; i += 4)
+    {
+        CoerceViaIO  *key = (CoerceViaIO *) list_nth(cat->args, i);
+        CoalesceExpr *val = (CoalesceExpr *) list_nth(cat->args, i + 2);
+        CoerceViaIO  *j;
+        Node         *k;
+
+        if (!IsA(key, CoerceViaIO) || !IsA(key->arg, FuncExpr) ||
+            ((FuncExpr *) key->arg)->funcid != cf_to_json_oid ||
+            !cf_is_text_const(list_nth(cat->args, i + 1), ":") ||
+            !IsA(val, CoalesceExpr) || list_length(val->args) != 2 ||
+            !cf_is_text_const(lsecond(val->args), "null") ||
+            (i + 4 < len && !cf_is_text_const(list_nth(cat->args, i + 3), ",")))
+            return false;
+        j = (CoerceViaIO *) linitial(val->args);
+        k = linitial(((FuncExpr *) key->arg)->args);
+        if (!IsA(j, CoerceViaIO) ||
+            (exprType((Node *) j->arg) != JSONOID && exprType((Node *) j->arg) != JSONBOID) ||
+            (len > 5 && (!IsA(k, Const) || exprType(k) != TEXTOID)))
+            return false;
+        pairs = lappend(lappend(pairs, k), k);
+    }
+    return len <= 5 || equal(cf_jsonb_key_order(pairs), pairs);
+}
+
 /* True for a jsonb operand whose object keys DuckDB holds in the order written,
- * where jsonb sorts them: text or json cast to jsonb, and a jsonb_build_object of
- * several pairs with a key that is not a constant. The operand is as the read
- * rewrite leaves it, and three of the rewrite's own casts to jsonb keep their
- * keys: of a function's json result (#>, jsonb_agg), of NULLIF, and of a built
- * object (cf_json_object), concat('{', …, '}') with each key to_json(k)::text.
- * cf_jsonb_key_order sorts the keys that are constants, and k is then a constant,
- * alone or under the one cast to text that cf_json_key gives it. */
+ * where jsonb sorts them: text or json cast to jsonb, alone or as a result of
+ * COALESCE or CASE. The operand is as the read rewrite leaves it, so three of the
+ * rewrite's own casts to jsonb are not such a cast: of a function's json result
+ * (#>, jsonb_agg), of NULLIF, and of a built object with its keys in jsonb's
+ * order (cf_is_sorted_object). A jsonb_build_object of several pairs with a key
+ * that is not a constant is a built object without that order. */
 static bool
 cf_jsonb_keys_as_written(Node *x)
 {
     CoerceViaIO *c = (CoerceViaIO *) x;
-    FuncExpr    *cat;
+    ListCell    *lc;
 
+    if (x == NULL)
+        return false;
+    if (IsA(x, CoalesceExpr))
+    {
+        foreach(lc, ((CoalesceExpr *) x)->args)
+            if (cf_jsonb_keys_as_written(lfirst(lc)))
+                return true;
+        return false;
+    }
+    if (IsA(x, CaseExpr))
+    {
+        foreach(lc, ((CaseExpr *) x)->args)
+            if (cf_jsonb_keys_as_written((Node *) lfirst_node(CaseWhen, lc)->result))
+                return true;
+        return cf_jsonb_keys_as_written((Node *) ((CaseExpr *) x)->defresult);
+    }
     if (!IsA(x, CoerceViaIO) || c->resulttype != JSONBOID || IsA(c->arg, NullIfExpr))
         return false;
     if (exprType((Node *) c->arg) == JSONOID)
         return !IsA(c->arg, FuncExpr) && !IsA(c->arg, CoalesceExpr);
-    cat = (FuncExpr *) c->arg;
-    cf_resolve_json_builder_oids();
-    if (!IsA(cat, FuncExpr) || cat->funcid != cf_concat_oid || cat->args == NIL ||
-        !cf_is_text_const(linitial(cat->args), "{") || !cf_is_text_const(llast(cat->args), "}"))
-        return true;
-    for (int i = 1; i + 1 < list_length(cat->args); i += 4)
-    {
-        CoerceViaIO *key = (CoerceViaIO *) list_nth(cat->args, i);
-        FuncExpr    *f   = IsA(key, CoerceViaIO) ? (FuncExpr *) key->arg : NULL;
-        Node        *k;
-
-        if (f == NULL || !IsA(f, FuncExpr) || f->funcid != cf_to_json_oid || f->args == NIL)
-            return true;
-        k = linitial(f->args);
-        if (IsA(k, RelabelType))
-            k = (Node *) ((RelabelType *) k)->arg;
-        else if (IsA(k, CoerceViaIO))
-            k = (Node *) ((CoerceViaIO *) k)->arg;
-        else if (IsA(k, FuncExpr) && ((FuncExpr *) k)->funcformat != COERCE_EXPLICIT_CALL &&
-                 list_length(((FuncExpr *) k)->args) == 1)
-            k = linitial(((FuncExpr *) k)->args);
-        if (list_length(cat->args) > 5 && !IsA(k, Const))
-            return true;
-    }
-    return false;
+    return !cf_is_sorted_object((Node *) c->arg);
 }
 
 /* An operand in the form a jsonb comparison takes: x::text, or DuckDB's json(x).

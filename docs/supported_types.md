@@ -111,6 +111,7 @@ SELECT count(*)
   FROM staging
  WHERE amount = 'NaN'
     OR 'NaN' = ANY (amounts)
+    OR array_ndims(tags) > 1
     OR array_lower(tags, 1) <> 1;
 ```
 
@@ -204,10 +205,10 @@ therefore refuses a comparison when one side is one of the following values:
 - a `::jsonb` cast of text or of a `json` column.
 - a `jsonb_build_object` with several pairs and a key that is not a constant.
 
-ColdFront checks only the compared value itself. Do not compare such a value
-through a sub-select or a common table expression (CTE), or inside a built
-object; DuckDB finds no match for an object whose keys are not in `jsonb`
-order.
+ColdFront checks only the compared value itself, including each result of a
+`CASE` or `COALESCE` expression. Do not compare such a value through a
+sub-select or a common table expression (CTE), or inside a built object;
+DuckDB finds no match for an object whose keys are not in `jsonb` order.
 
 ColdFront also refuses the following comparisons:
 

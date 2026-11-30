@@ -256,14 +256,25 @@ SELECT public.jdocs_same($q$SELECT id FROM %1$s WHERE doc = jsonb_build_object('
 -- Constant keys of another type than text are constants too.
 SELECT public.jdocs_same($q$SELECT id FROM %1$s WHERE id <= 2 AND jsonb_build_object('b'::varchar, 1, true, 2, 7, 3) = '{"7": 3, "b": 1, "true": 2}'
                              ORDER BY id$q$) AS built_typed_keys;
+-- A key that is a cast of a constant, or an expression of constants, is a
+-- constant too.
+SELECT public.jdocs_same($q$SELECT id FROM %1$s WHERE doc = jsonb_build_object('t', 'x', 'k'::varchar::text, 1) ORDER BY id$q$) AS built_cast_key,
+       public.jdocs_same($q$SELECT id FROM %1$s WHERE doc = jsonb_build_object('t', 'x', 'k' || '', 1) ORDER BY id$q$) AS built_folded_key;
 -- DuckDB holds the keys of some objects in the order written, where jsonb sorts
 -- them, so such an object never matches an equal document. A comparison with one
 -- is refused: text cast to jsonb, and jsonb_build_object with several pairs and a
--- key that is not a constant, in =, an IN list, IN (SELECT ...) and a simple CASE;
--- and the same text built with concat.
+-- key that is not a constant, in =, an IN list, IN (SELECT ...) and a simple CASE,
+-- and as a result of COALESCE or CASE; and the same text built with concat, also
+-- in the form of a built object.
 SELECT id FROM public.jdocs WHERE doc = ('{"t": "x", "k": ' || id || '}')::jsonb;
 SELECT id FROM public.jdocs WHERE jsonb_build_object(name, 1, 'a', 2) = '{"a": 2, "b": 1}';
-SELECT id FROM public.jdocs WHERE doc = jsonb_build_object('t', 'x', 'k' || '', 1);
+SELECT id FROM public.jdocs WHERE doc = COALESCE(('{"t": "x", "k": ' || id || '}')::jsonb, '{}');
+SELECT id FROM public.jdocs WHERE doc = CASE WHEN id = 1 THEN ('{"t": "x", "k": ' || id || '}')::jsonb ELSE doc END;
+SELECT id FROM public.jdocs
+ WHERE doc = concat('{'::text, to_json('t'::text)::text, ':'::text, '"x","k":' || id, '}'::text)::jsonb;
+SELECT id FROM public.jdocs
+ WHERE doc = concat('{'::text, to_json('t'::text)::text, ':'::text, COALESCE(to_json('x'::text)::text, 'null'::text), ','::text,
+                    to_json('k'::text)::text, ':'::text, COALESCE(to_json(id)::text, 'null'::text), '}'::text)::jsonb;
 SELECT id FROM public.jdocs WHERE ('{"t": "x", "k": ' || id || '}')::jsonb IN ('{"k": 1, "t": "x"}', '[1]');
 SELECT id FROM public.jdocs WHERE doc IN (SELECT ('{"t": "x", "k": ' || id || '}')::jsonb FROM public.jdocs WHERE id = 1);
 SELECT CASE ('{"t": "x", "k": ' || id || '}')::jsonb WHEN '{"k": 1, "t": "x"}' THEN 'match' ELSE 'no' END
@@ -309,6 +320,17 @@ SELECT :'v' = :'h' AS prepared_7;
 SELECT name, generic_plans, custom_plans FROM pg_prepared_statements WHERE name = 'by_doc';
 DEALLOCATE by_doc;
 DEALLOCATE by_doc_heap;
+-- An object of one pair has one key order, so its key takes a bound parameter.
+PREPARE by_key(jsonb, int) AS
+  SELECT COALESCE(string_agg(id::text, ',' ORDER BY id), 'none') AS v FROM public.jdocs WHERE jsonb_build_object($2, id) = $1;
+PREPARE by_key_heap(jsonb, int) AS
+  SELECT COALESCE(string_agg(id::text, ',' ORDER BY id), 'none') AS h FROM public._jdocs WHERE jsonb_build_object($2, id) = $1;
+EXECUTE by_key('{"5": 2}', 5) \gset
+EXECUTE by_key_heap('{"5": 2}', 5) \gset
+SELECT :'v' = :'h' AS built_parameter_key, :'h' AS heap_rows;
+\unset v
+DEALLOCATE by_key;
+DEALLOCATE by_key_heap;
 -- pg_duckdb (c04e6a2) alone cannot take a jsonb parameter, which is why coldfront
 -- folds one into the read (param_needs_value_walker) and plans each execution
 -- from its value. The statement fails for as long as that is needed.

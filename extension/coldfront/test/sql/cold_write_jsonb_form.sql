@@ -92,9 +92,11 @@ INSERT INTO public.dv SELECT id, doc FROM public.src WHERE doc = '{"a": 1}';
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data > '9';
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data || '{}' = '{}';
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND ARRAY[data] = ARRAY['{}'::jsonb];
--- A comparison with text cast to jsonb is refused too, and an object built from
--- constant keys is compared with its keys in jsonb's order.
+-- A comparison with text cast to jsonb is refused too, also as a result of
+-- COALESCE, and an object built from constant keys is compared with its keys in
+-- jsonb's order.
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = note::jsonb;
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = COALESCE(note::jsonb, '{}');
 EXPLAIN (COSTS OFF, VERBOSE)
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = jsonb_build_object('b', 1, 'a', 2);
 -- The DuckDB statement names pg_duckdb's functions as DuckDB knows them,
