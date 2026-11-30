@@ -33,6 +33,13 @@ this project adheres to
   or `jsonb_typeof`, with an error that names it; DuckDB ran `||` as a
   concatenation of the two documents' text. A read that PostgreSQL runs itself
   refuses none of these.
+- A read that DuckDB runs refuses a comparison with a `::jsonb` cast of text,
+  or with a `jsonb_build_object` that has several pairs and a key that is not
+  a constant, because DuckDB keeps the keys of such an object in the order
+  written. The read also refuses a `DISTINCT`, `GROUP BY`, `PARTITION BY`,
+  `DISTINCT` aggregate or set operation whose `jsonb` key is not a stored
+  column or a constant, because DuckDB groups by text and writes a value that
+  it computes in another text than an equal stored document.
 - On a read that DuckDB runs, `pg_typeof` names the type PostgreSQL resolved
   for its argument, as `text`, such as `character varying` where it named
   DuckDB's `varchar`.

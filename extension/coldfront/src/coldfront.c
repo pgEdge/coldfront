@@ -1934,6 +1934,84 @@ cf_refuse_jsonb_order(const char *what)
                      "not in jsonb's order. For example, the text 10 sorts before 9.")));
 }
 
+/* True if a grouping key, over the target list tlist, holds a jsonb DuckDB does
+ * not hold in PostgreSQL's rendering (cf_jsonb_rendered). DuckDB groups jsonb
+ * values by their text, and a value it computes is in another text than an equal
+ * stored document. qs: the query levels, innermost first. */
+static bool
+cf_jsonb_group_key(List *group, List *tlist, List *qs)
+{
+    ListCell *lc;
+
+    foreach(lc, group)
+    {
+        Node *e = (Node *) get_sortgroupclause_expr(lfirst_node(SortGroupClause, lc), tlist);
+
+        if (cf_holds_jsonb(e) && !cf_jsonb_rendered(e, qs))
+            return true;
+    }
+    return false;
+}
+
+/* Refuse a grouping by such a key (cf_jsonb_group_key), in a read DuckDB runs. */
+static void
+cf_refuse_jsonb_group(const char *what)
+{
+    ereport(ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("coldfront: %s on a jsonb value that is not a stored document or a constant "
+                    "is not supported on a tiered or decoupled view", what),
+             errhint("This statement runs in DuckDB, which groups jsonb values by their text, and "
+                     "writes a value it computes in another text than an equal stored document.")));
+}
+
+/* Refuse a branch of the set-operation tree n whose column is such a key, where a
+ * set operation above the branch compares rows, as all but UNION ALL do. A branch
+ * is a sub-select of the range table of the query that heads the levels qs. */
+static void
+cf_refuse_jsonb_setop(Node *n, bool compares, List *qs)
+{
+    Query    *sub;
+    ListCell *lc;
+
+    if (n != NULL && IsA(n, SetOperationStmt))
+    {
+        compares = compares || ((SetOperationStmt *) n)->groupClauses != NIL;
+        cf_refuse_jsonb_setop(((SetOperationStmt *) n)->larg, compares, qs);
+        cf_refuse_jsonb_setop(((SetOperationStmt *) n)->rarg, compares, qs);
+    }
+    if (n == NULL || !IsA(n, RangeTblRef) || !compares)
+        return;
+    sub = rt_fetch(((RangeTblRef *) n)->rtindex, ((Query *) linitial(qs))->rtable)->subquery;
+    foreach(lc, sub == NULL ? NIL : sub->targetList)
+    {
+        TargetEntry *t = lfirst_node(TargetEntry, lc);
+
+        if (!t->resjunk && cf_holds_jsonb((Node *) t->expr) &&
+            (sub->setOperations != NULL ||
+             !cf_jsonb_rendered((Node *) t->expr, lcons(sub, list_copy(qs)))))
+            cf_refuse_jsonb_group("UNION, INTERSECT or EXCEPT");
+    }
+}
+
+/* Refuse what groups the rows of the query q by such a key: GROUP BY, DISTINCT,
+ * PARTITION BY, and a set operation that compares rows. qs: the levels above q. */
+static void
+cf_refuse_jsonb_groups(Query *q, List *qs)
+{
+    ListCell *lc;
+
+    qs = lcons(q, list_copy(qs));
+    if (cf_jsonb_group_key(q->groupClause, q->targetList, qs))
+        cf_refuse_jsonb_group("GROUP BY");
+    if (cf_jsonb_group_key(q->distinctClause, q->targetList, qs))
+        cf_refuse_jsonb_group("DISTINCT");
+    foreach(lc, q->windowClause)
+        if (cf_jsonb_group_key(lfirst_node(WindowClause, lc)->partitionClause, q->targetList, qs))
+            cf_refuse_jsonb_group("PARTITION BY");
+    cf_refuse_jsonb_setop(q->setOperations, false, qs);
+}
+
 /* Refuse an operator of pg_catalog that DuckDB answers from the text of the jsonb
  * its operands hold: <, <=, > and >= on any value that holds jsonb, as an
  * ordering, and = and <> on an array or a row that holds jsonb, which the
@@ -2060,6 +2138,8 @@ cf_json_builder_mutator(Node *node, void *ctx)
         foreach(lc, q->windowClause)
             if (!jc->defer && cf_jsonb_sort_key(lfirst_node(WindowClause, lc)->orderClause, q->targetList))
                 cf_refuse_jsonb_order("a window's ORDER BY");
+        if (!jc->defer)
+            cf_refuse_jsonb_groups(q, jc->qs);
         jc->qs = lcons(node, jc->qs);
         q      = query_tree_mutator((Query *) node, cf_json_builder_mutator, ctx, 0);
         jc->qs = list_delete_first(jc->qs);
@@ -2077,6 +2157,9 @@ cf_json_builder_mutator(Node *node, void *ctx)
     if (!jc->defer && IsA(node, Aggref) &&
         cf_jsonb_sort_key(((Aggref *) node)->aggorder, ((Aggref *) node)->args))
         cf_refuse_jsonb_order("an aggregate's ORDER BY");
+    if (!jc->defer && IsA(node, Aggref) &&
+        cf_jsonb_group_key(((Aggref *) node)->aggdistinct, ((Aggref *) node)->args, jc->qs))
+        cf_refuse_jsonb_group("DISTINCT in an aggregate");
     if (!jc->defer && IsA(node, Aggref) && list_length(((Aggref *) node)->aggargtypes) == 1 &&
         cf_jsonb_extreme(((Aggref *) node)->aggfnoid, linitial_oid(((Aggref *) node)->aggargtypes)))
         cf_refuse_jsonb_order(get_func_name(((Aggref *) node)->aggfnoid));

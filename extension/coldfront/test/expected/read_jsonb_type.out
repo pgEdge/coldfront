@@ -284,6 +284,52 @@ SELECT public.jdocs_same($q$SELECT count(*) AS n FROM %1$s WHERE id <= 6 GROUP B
  t            | t          | t
 (1 row)
 
+-- A stored column is also the key of a DISTINCT aggregate and of PARTITION BY,
+-- and a computed column beside a UNION, under UNION ALL alone, is compared with
+-- nothing.
+SELECT public.jdocs_same($q$SELECT count(DISTINCT doc) FROM %1$s WHERE id <= 6$q$) AS distinct_aggregate,
+       public.jdocs_same($q$SELECT id, count(*) OVER (PARTITION BY doc) FROM %1$s WHERE id <= 6 ORDER BY id$q$) AS partition_by_doc,
+       public.jdocs_same($q$SELECT count(*) FROM ((SELECT doc FROM %1$s WHERE id <= 3 UNION SELECT doc FROM %1$s WHERE id <= 6)
+                                                  UNION ALL SELECT doc -> 'k' FROM %1$s) s$q$) AS union_all_beside_union;
+ distinct_aggregate | partition_by_doc | union_all_beside_union 
+--------------------+------------------+------------------------
+ t                  | t                | t
+(1 row)
+
+-- A value DuckDB computes is in DuckDB's text, which puts it in another group
+-- than an equal stored document. A grouping key that is not a stored column or a
+-- constant is refused: in DISTINCT, UNION and GROUP BY, also in a nested query
+-- or a CTE, in a DISTINCT aggregate and in PARTITION BY.
+SELECT DISTINCT x FROM (SELECT doc AS x FROM public.jdocs WHERE id = 2
+                        UNION ALL SELECT jsonb_build_object('k', 2) FROM public.jdocs WHERE id = 2) s;
+ERROR:  coldfront: DISTINCT on a jsonb value that is not a stored document or a constant is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which groups jsonb values by their text, and writes a value it computes in another text than an equal stored document.
+SELECT doc FROM public.jdocs WHERE id = 2 UNION SELECT jsonb_build_object('k', 2) FROM public.jdocs WHERE id = 2;
+ERROR:  coldfront: UNION, INTERSECT or EXCEPT on a jsonb value that is not a stored document or a constant is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which groups jsonb values by their text, and writes a value it computes in another text than an equal stored document.
+SELECT x, count(*) FROM (SELECT doc AS x FROM public.jdocs WHERE id = 2
+                         UNION ALL SELECT jsonb_build_object('k', 2) FROM public.jdocs WHERE id = 2) s GROUP BY x;
+ERROR:  coldfront: GROUP BY on a jsonb value that is not a stored document or a constant is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which groups jsonb values by their text, and writes a value it computes in another text than an equal stored document.
+SELECT DISTINCT y FROM (SELECT DISTINCT x AS y
+                          FROM (SELECT doc AS x FROM public.jdocs WHERE id = 2
+                                UNION ALL SELECT jsonb_build_object('k', 2) FROM public.jdocs WHERE id = 2) s) t;
+ERROR:  coldfront: DISTINCT on a jsonb value that is not a stored document or a constant is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which groups jsonb values by their text, and writes a value it computes in another text than an equal stored document.
+WITH m AS MATERIALIZED (SELECT doc AS x FROM public.jdocs WHERE id = 2
+                        UNION ALL SELECT jsonb_build_object('k', 2) FROM public.jdocs WHERE id = 2)
+SELECT DISTINCT x FROM m;
+ERROR:  coldfront: DISTINCT on a jsonb value that is not a stored document or a constant is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which groups jsonb values by their text, and writes a value it computes in another text than an equal stored document.
+SELECT DISTINCT jsonb_build_object('k', doc -> 'k') FROM public.jdocs;
+ERROR:  coldfront: DISTINCT on a jsonb value that is not a stored document or a constant is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which groups jsonb values by their text, and writes a value it computes in another text than an equal stored document.
+SELECT count(DISTINCT doc -> 'k') FROM public.jdocs;
+ERROR:  coldfront: DISTINCT in an aggregate on a jsonb value that is not a stored document or a constant is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which groups jsonb values by their text, and writes a value it computes in another text than an equal stored document.
+SELECT id, count(*) OVER (PARTITION BY doc -> 'k') FROM public.jdocs;
+ERROR:  coldfront: PARTITION BY on a jsonb value that is not a stored document or a constant is not supported on a tiered or decoupled view
+HINT:  This statement runs in DuckDB, which groups jsonb values by their text, and writes a value it computes in another text than an equal stored document.
 -- The same join written with USING or NATURAL is refused: PostgreSQL deparses
 -- those by column name, so the comparison cannot be rewritten.
 SELECT count(*) FROM public.jdocs a JOIN public._jdocs b USING (doc);
@@ -326,11 +372,10 @@ SELECT :'v'::boolean = ((SELECT jsonb_agg(name ORDER BY id) FROM public._jdocs)
 SELECT public.jdocs_same($q$SELECT (SELECT jsonb_agg(name ORDER BY id) FROM %1$s)::jsonb
                                    = (SELECT jsonb_agg(name ORDER BY id) FROM %1$s WHERE id <= 99)::jsonb$q$) AS agg_eq_agg_through_cast,
        public.jdocs_same($q$SELECT id FROM %1$s WHERE jsonb_build_object('n', name) = jsonb_build_object('n', 'b')
-                             ORDER BY id$q$) AS object_eq_object,
-       public.jdocs_same($q$SELECT count(*) FROM (SELECT DISTINCT jsonb_build_object('k', doc -> 'k') FROM %1$s) s$q$) AS distinct_objects;
- agg_eq_agg_through_cast | object_eq_object | distinct_objects 
--------------------------+------------------+------------------
- t                       | t                | t
+                             ORDER BY id$q$) AS object_eq_object;
+ agg_eq_agg_through_cast | object_eq_object 
+-------------------------+------------------
+ t                       | t
 (1 row)
 
 -- (E) The text the read returns is the text PostgreSQL renders the jsonb as.

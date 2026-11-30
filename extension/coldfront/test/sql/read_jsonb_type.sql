@@ -177,6 +177,31 @@ SELECT public.jdocs_same($q$SELECT count(*) AS n FROM %1$s WHERE id <= 6 GROUP B
                                                   UNION SELECT doc FROM %1$s WHERE id BETWEEN 2 AND 5) s$q$) AS union_docs,
        public.jdocs_same($q$SELECT a.id, b.id FROM %1$s a JOIN public._jdocs b ON a.doc = b.doc
                               WHERE a.id <= 6 AND b.id <= 6 ORDER BY a.id, b.id$q$) AS join_on_doc;
+-- A stored column is also the key of a DISTINCT aggregate and of PARTITION BY,
+-- and a computed column beside a UNION, under UNION ALL alone, is compared with
+-- nothing.
+SELECT public.jdocs_same($q$SELECT count(DISTINCT doc) FROM %1$s WHERE id <= 6$q$) AS distinct_aggregate,
+       public.jdocs_same($q$SELECT id, count(*) OVER (PARTITION BY doc) FROM %1$s WHERE id <= 6 ORDER BY id$q$) AS partition_by_doc,
+       public.jdocs_same($q$SELECT count(*) FROM ((SELECT doc FROM %1$s WHERE id <= 3 UNION SELECT doc FROM %1$s WHERE id <= 6)
+                                                  UNION ALL SELECT doc -> 'k' FROM %1$s) s$q$) AS union_all_beside_union;
+-- A value DuckDB computes is in DuckDB's text, which puts it in another group
+-- than an equal stored document. A grouping key that is not a stored column or a
+-- constant is refused: in DISTINCT, UNION and GROUP BY, also in a nested query
+-- or a CTE, in a DISTINCT aggregate and in PARTITION BY.
+SELECT DISTINCT x FROM (SELECT doc AS x FROM public.jdocs WHERE id = 2
+                        UNION ALL SELECT jsonb_build_object('k', 2) FROM public.jdocs WHERE id = 2) s;
+SELECT doc FROM public.jdocs WHERE id = 2 UNION SELECT jsonb_build_object('k', 2) FROM public.jdocs WHERE id = 2;
+SELECT x, count(*) FROM (SELECT doc AS x FROM public.jdocs WHERE id = 2
+                         UNION ALL SELECT jsonb_build_object('k', 2) FROM public.jdocs WHERE id = 2) s GROUP BY x;
+SELECT DISTINCT y FROM (SELECT DISTINCT x AS y
+                          FROM (SELECT doc AS x FROM public.jdocs WHERE id = 2
+                                UNION ALL SELECT jsonb_build_object('k', 2) FROM public.jdocs WHERE id = 2) s) t;
+WITH m AS MATERIALIZED (SELECT doc AS x FROM public.jdocs WHERE id = 2
+                        UNION ALL SELECT jsonb_build_object('k', 2) FROM public.jdocs WHERE id = 2)
+SELECT DISTINCT x FROM m;
+SELECT DISTINCT jsonb_build_object('k', doc -> 'k') FROM public.jdocs;
+SELECT count(DISTINCT doc -> 'k') FROM public.jdocs;
+SELECT id, count(*) OVER (PARTITION BY doc -> 'k') FROM public.jdocs;
 -- The same join written with USING or NATURAL is refused: PostgreSQL deparses
 -- those by column name, so the comparison cannot be rewritten.
 SELECT count(*) FROM public.jdocs a JOIN public._jdocs b USING (doc);
@@ -201,8 +226,7 @@ SELECT :'v'::boolean = ((SELECT jsonb_agg(name ORDER BY id) FROM public._jdocs)
 SELECT public.jdocs_same($q$SELECT (SELECT jsonb_agg(name ORDER BY id) FROM %1$s)::jsonb
                                    = (SELECT jsonb_agg(name ORDER BY id) FROM %1$s WHERE id <= 99)::jsonb$q$) AS agg_eq_agg_through_cast,
        public.jdocs_same($q$SELECT id FROM %1$s WHERE jsonb_build_object('n', name) = jsonb_build_object('n', 'b')
-                             ORDER BY id$q$) AS object_eq_object,
-       public.jdocs_same($q$SELECT count(*) FROM (SELECT DISTINCT jsonb_build_object('k', doc -> 'k') FROM %1$s) s$q$) AS distinct_objects;
+                             ORDER BY id$q$) AS object_eq_object;
 
 -- (E) The text the read returns is the text PostgreSQL renders the jsonb as.
 SELECT string_agg(COALESCE(doc::text, 'NULL'), ' | ' ORDER BY id) AS v FROM public.jdocs \gset
