@@ -460,7 +460,6 @@ SELECT 'CNT:'||count(*) FROM iceonly;
 SELECT 'JSONTYPE:'||pg_typeof(data)::text FROM iceonly LIMIT 1;
 SELECT 'JSON:'||(data->>'a') FROM iceonly WHERE id=1;
 SELECT 'JB_EQ:'||count(*) FROM iceonly WHERE data = '{"a":1}';
-SELECT 'JB_AGGCMP:'||((SELECT jsonb_agg(status ORDER BY id) FROM iceonly) IS DISTINCT FROM (SELECT jsonb_agg(status ORDER BY id) FROM iceonly WHERE id = 1))::text;
 CREATE TABLE iceonly_copy AS SELECT id, data FROM iceonly;
 SELECT 'JB_COPYTYPE:'||atttypid::regtype::text FROM pg_attribute WHERE attrelid = 'iceonly_copy'::regclass AND attname = 'data';
 SELECT 'JB_COPYDATA:'||string_agg(data::text, ' ' ORDER BY id) FROM iceonly_copy;
@@ -489,7 +488,8 @@ EOSQL
     assert_eq "decoupled jsonb column reads as jsonb"   "jsonb" "$(extract JSONTYPE "$O")"
     assert_eq "decoupled jsonb round-trip (data->>a)"   "1"    "$(extract JSON "$O")"
     assert_eq "decoupled jsonb = a constant in another spelling" "1" "$(extract JB_EQ "$O")"
-    assert_eq "decoupled jsonb_agg IS DISTINCT FROM jsonb_agg" "true" "$(extract JB_AGGCMP "$O")"
+    assert_err "decoupled jsonb_agg IS DISTINCT FROM jsonb_agg is refused" "a jsonb comparison on a tiered or decoupled view takes" \
+        "$(q_may "$HOST" "SELECT (SELECT jsonb_agg(status ORDER BY id) FROM iceonly) IS DISTINCT FROM (SELECT jsonb_agg(status ORDER BY id) FROM iceonly WHERE id = 1);")"
     assert_eq "a table created from the read has a jsonb column" "jsonb" "$(extract JB_COPYTYPE "$O")"
     assert_eq "and holds the documents as jsonb renders them" '{"a": 1} {"a": 2}' "$(extract JB_COPYDATA "$O")"
     assert_eq "decoupled multi-row INSERT (3 rows)"     "3"    "$(extract MULTI "$O")"
