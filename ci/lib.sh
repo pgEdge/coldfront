@@ -181,11 +181,11 @@ cell_prefix() { printf 'coldfront-ci/%s-%s' "$(date -u +%Y%m%dT%H%M%SZ)" "$(head
 # s3cli <args...>: the host's AWS CLI with the identity in the env file
 # COLDFRONT_CLI_ENV names and nothing else: a local cell's session keys, or
 # AWS_CONFIG_FILE and AWS_PROFILE for the token-based role chain. The caller's
-# AWS_* variables are dropped and ~/.aws is not read, so neither can send a
-# purge to another identity or endpoint. It needs AWS's own build of the CLI
-# v2, which GitHub's runners ship; a distribution's repackaged build can fail
-# (Ubuntu's 2.31.35 on Python 3.14 fails on list-objects-v2 before it sends a
-# request).
+# AWS_* variables are dropped and its AWS config and credentials files are not
+# read, so neither can send a purge to another identity or endpoint. It needs
+# AWS's own build of the CLI v2, which GitHub's runners ship; a distribution's
+# repackaged build can fail (Ubuntu's 2.31.35 on Python 3.14 fails on
+# list-objects-v2 before it sends a request).
 s3cli() {
     local vars
     mapfile -t vars < <(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "${COLDFRONT_CLI_ENV:?}")
