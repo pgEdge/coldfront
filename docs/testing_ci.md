@@ -104,16 +104,16 @@ their test data in three ways:
 
 - Each cell writes under its own prefix and deletes that prefix at teardown.
 - In GitHub Actions, each cloud job deletes every prefix again when it ends.
-- An hourly workflow
-  ([.github/workflows/sweep.yml](https://github.com/pgEdge/ColdFront/blob/main/.github/workflows/sweep.yml))
-  removes `coldfront-ci/` prefixes older than six hours from the CI bucket,
-  `COLDFRONT_AWS_BUCKET`, and the CI filesystem, `COLDFRONT_AZURE_FILESYSTEM`
+- Each cloud job then sweeps up what earlier runs left: it removes
+  `coldfront-ci/` prefixes older than six hours from the CI bucket,
+  `COLDFRONT_AWS_BUCKET`, or the CI filesystem, `COLDFRONT_AZURE_FILESYSTEM`
   in `COLDFRONT_AZURE_ACCOUNT`, as the `cloud-aws` and `cloud-azure`
   environments set them, and fails if it finds anything to remove.
 
 When you run a vended cell locally, the job-end purge does not apply. The
 sweep cleans the CI bucket and the CI filesystem whatever started the run, so
-it also covers a local run that uses them. It does not cover any other bucket,
+the next cloud job in GitHub Actions also covers a local run that uses them,
+once the run's prefix is six hours old. It does not cover any other bucket,
 or any other filesystem in the same storage account. If a local run against
 other cloud resources does not finish its teardown, delete the cell's prefix
 under `coldfront-ci/` in the bucket or filesystem that the run used.
@@ -185,7 +185,7 @@ variables it requires:
 | `aws`   | Real AWS S3 (native virtual-hosted addressing over HTTPS) | `COLDFRONT_AWS_ACCESS_KEY` | `COLDFRONT_AWS_SECRET_KEY`, `_BUCKET`, `_REGION` |
 | `azure` | Real Azure ADLS Gen2 | `COLDFRONT_AZURE_CONNECTION_STRING` | `COLDFRONT_AZURE_ACCOUNT`, `_FILESYSTEM`, `_KEY` |
 | `azure-vended` | Real Azure ADLS Gen2 with SAS vending (vanilla only) | `COLDFRONT_AZURE_ACCOUNT`, and either `COLDFRONT_AZURE_KEY` (the account's key as the warehouse credential) or `COLDFRONT_AZURE_TOKEN_FILE` (the job's OIDC token, which `ci/cloud.sh azure` writes and sets) | `COLDFRONT_AZURE_FILESYSTEM`; with the token file, also `COLDFRONT_AZURE_CLIENT_ID` and `_TENANT_ID` (the managed identity, on an account with key access off), and the cells must run under `ci/cloud.sh azure run` |
-| `aws-vended` | Real AWS S3 with STS vending and no stored key (vanilla only) | `COLDFRONT_AWS_DATA_ROLE_ARN`, `COLDFRONT_AWS_EXTERNAL_ID`, and `COLDFRONT_AWS_BUCKET` (with versioning never enabled, since the purge deletes without version ids) | `COLDFRONT_AWS_REGION`. In CI, the cells run under `ci/cloud.sh aws run`, which also requires `_CI_ROLE_ARN` and supplies the job's OIDC token. Locally, the AWS CLI on the host, which exports the caller's own AWS session with `aws configure export-credentials`; the session must be allowed to assume the data role and, since the cell purges its prefix as the caller, needs `s3:ListBucket` and `s3:ListBucketMultipartUploads` on the bucket and `s3:DeleteObject` and `s3:AbortMultipartUpload` on the objects under `coldfront-ci/` |
+| `aws-vended` | Real AWS S3 with STS vending and no stored key (vanilla only) | `COLDFRONT_AWS_DATA_ROLE_ARN`, `COLDFRONT_AWS_EXTERNAL_ID`, and `COLDFRONT_AWS_BUCKET` (with versioning never enabled, since the purge deletes without version ids) | `COLDFRONT_AWS_REGION`. In CI, the cells run under `ci/cloud.sh aws run`, which also requires `_CI_ROLE_ARN` and supplies the job's OIDC token. Locally, the AWS CLI v2 on the host, which exports the caller's own AWS session with `aws configure export-credentials` and must be AWS's own build rather than a distribution's package (Ubuntu's 2.31.35 package fails on Python 3.14); the session must be allowed to assume the data role and, since the cell purges its prefix as the caller, needs `s3:ListBucket` and `s3:ListBucketMultipartUploads` on the bucket and `s3:DeleteObject` and `s3:AbortMultipartUpload` on the objects under `coldfront-ci/` |
 | `gcs`   | Real GCS via S3 interoperability (HMAC) | `COLDFRONT_GCS_ACCESS_KEY` | `COLDFRONT_GCS_SECRET_KEY`, `_BUCKET` |
 
 In GitHub Actions, the full matrix job reads the `aws`, `azure`, `gcs`, and

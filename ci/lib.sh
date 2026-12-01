@@ -178,31 +178,19 @@ topo_teardown() {
 # coldfront-ci/<UTC yyyymmddThhmmssZ>-<random>.
 cell_prefix() { printf 'coldfront-ci/%s-%s' "$(date -u +%Y%m%dT%H%M%SZ)" "$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"; }
 
-# pull_image <image>: pull with a retry, because a public registry refuses a
-# pull over its per-second quota (ECR Public: one unauthenticated pull per
-# second) and the refusal is momentary. Five attempts, the waits growing from
-# 5 to 20 seconds.
-pull_image() {
-    local i
-    for i in 1 2 3 4 5; do
-        docker pull -q "$1" >/dev/null && return 0
-        [ "$i" -lt 5 ] && sleep $((i * 5))
-    done
-    echo "pull_image: $1 could not be pulled" >&2
-    return 1
-}
-
-# s3cli <args...>: the AWS CLI from AWS's own image, pinned by digest, so a
-# host's CLI packaging cannot break a purge (Ubuntu's 2.31.35 build on Python
-# 3.14 fails on list-objects-v2 before it sends a request). Its identity is the
-# env file COLDFRONT_CLI_ENV names and nothing from the caller's shell: a local
-# cell's session keys, or AWS_CONFIG_FILE and AWS_PROFILE for the token-based
-# role chain, whose directory (COLDFRONT_CLOUD_DIR) is mounted at its own path
-# so the config's file paths hold inside the container.
-S3CLI_IMAGE="public.ecr.aws/aws-cli/aws-cli:2.37.9@sha256:92de75724b6a746951f0e8b915d86bbccd7cb55aff96cd0cb4f7017272160780"
+# s3cli <args...>: the host's AWS CLI with the identity in the env file
+# COLDFRONT_CLI_ENV names and nothing else: a local cell's session keys, or
+# AWS_CONFIG_FILE and AWS_PROFILE for the token-based role chain. The caller's
+# AWS_* variables are dropped and its AWS config and credentials files are not
+# read, so neither can send a purge to another identity or endpoint. It needs
+# AWS's own build of the CLI v2, which GitHub's runners ship; a distribution's
+# repackaged build can fail (Ubuntu's 2.31.35 on Python 3.14 fails on
+# list-objects-v2 before it sends a request).
 s3cli() {
-    docker run --rm ${COLDFRONT_CLOUD_DIR:+-v "$COLDFRONT_CLOUD_DIR:$COLDFRONT_CLOUD_DIR:ro"} \
-        --env-file "${COLDFRONT_CLI_ENV:?}" -e AWS_REGION="${COLDFRONT_AWS_REGION:-}" "$S3CLI_IMAGE" "$@"
+    local vars
+    mapfile -t vars < <(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "${COLDFRONT_CLI_ENV:?}")
+    (unset "${!AWS_@}"; exec env AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null \
+        AWS_REGION="${COLDFRONT_AWS_REGION:-}" "${vars[@]}" aws "$@")
 }
 
 # s3_purge <bucket> <prefix>: abort every incomplete multipart upload and
@@ -226,15 +214,11 @@ s3_purge() {
     [ "$objects" = 0 ] && [ "$uploads" = 0 ]
 }
 
-# azcli <args...>: the Azure CLI from Microsoft's image, pinned by digest. Its
-# login state lives in COLDFRONT_CLOUD_DIR/azure, mounted read-write, so one
-# federated login (az_login) serves the calls that follow it; the token
-# directory is mounted at its own path for the login.
-AZCLI_IMAGE="mcr.microsoft.com/azure-cli:2.91.0@sha256:933eb8dcb81aecb6f77e03c5b8660f0a1dfa9e1d16525763a27f86ff3b83a044"
-azcli() {
-    docker run --rm -v "$COLDFRONT_CLOUD_DIR:$COLDFRONT_CLOUD_DIR" -e AZURE_CONFIG_DIR="$COLDFRONT_CLOUD_DIR/azure" \
-        -e AZURE_CORE_OUTPUT=tsv "$AZCLI_IMAGE" az "$@"
-}
+# azcli <args...>: the runner's Azure CLI, its login state in
+# COLDFRONT_CLOUD_DIR/azure rather than ~/.azure, so one federated login
+# (az_login) serves the calls that follow it. Only ci/cloud.sh's GitHub jobs
+# call it, so the environment it runs in is the job's own.
+azcli() { AZURE_CONFIG_DIR="$COLDFRONT_CLOUD_DIR/azure" AZURE_CORE_OUTPUT=tsv az "$@"; }
 
 # az_login: sign the CLI in as the managed identity with the job's OIDC token.
 # The token lives a few minutes, the session it opens about an hour, so each

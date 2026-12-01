@@ -50,7 +50,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -102,7 +102,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -160,7 +160,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -177,7 +177,11 @@ jobs:
   # Lakekeeper uses: it assumes the data role and vends per-table credentials.
   # Every cell writes under its own prefix and purges it at teardown; the
   # job-end step purges them again under `if: always()`, so a failed or
-  # cancelled job leaves nothing in the bucket.
+  # cancelled job leaves nothing in the bucket. The last step sweeps up what
+  # an earlier run left, one whose runner died or a local run against the same
+  # bucket: it removes every prefix older than six hours, which no running job
+  # can own, and fails, so the leak is seen. It runs the runner's own AWS CLI
+  # as the identity the job already has, so it pulls nothing.
   cloud-aws:
     name: cloud (aws-vended, PG 18)
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -202,7 +206,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -219,28 +223,8 @@ jobs:
       - name: purge the cells' prefixes
         if: always()
         run: ci/cloud.sh aws finish
-
-  sweep-aws:
-    name: sweep (aws)
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    environment:
-      name: cloud-aws
-      deployment: false
-    permissions:
-      contents: read
-      id-token: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      COLDFRONT_AWS_BUCKET: ${{ vars.COLDFRONT_AWS_BUCKET }}
-      COLDFRONT_AWS_REGION: ${{ vars.COLDFRONT_AWS_REGION }}
-      COLDFRONT_AWS_CI_ROLE_ARN: ${{ vars.COLDFRONT_AWS_CI_ROLE_ARN }}
-      COLDFRONT_AWS_DATA_ROLE_ARN: ${{ vars.COLDFRONT_AWS_DATA_ROLE_ARN }}
-      COLDFRONT_AWS_EXTERNAL_ID: ${{ vars.COLDFRONT_AWS_EXTERNAL_ID }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: ci/cloud.sh aws sweep
+      - name: sweep what earlier runs left
+        if: ${{ !cancelled() }}
         run: ci/cloud.sh aws sweep
 
   cloud-azure:
@@ -266,7 +250,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -283,25 +267,6 @@ jobs:
       - name: purge the cells' prefixes
         if: always()
         run: ci/cloud.sh azure finish
-
-  sweep-azure:
-    name: sweep (azure)
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    environment:
-      name: cloud-azure
-      deployment: false
-    permissions:
-      contents: read
-      id-token: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      COLDFRONT_AZURE_ACCOUNT: ${{ vars.COLDFRONT_AZURE_ACCOUNT }}
-      COLDFRONT_AZURE_FILESYSTEM: ${{ vars.COLDFRONT_AZURE_FILESYSTEM }}
-      COLDFRONT_AZURE_CLIENT_ID: ${{ vars.COLDFRONT_AZURE_CLIENT_ID }}
-      COLDFRONT_AZURE_TENANT_ID: ${{ vars.COLDFRONT_AZURE_TENANT_ID }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: ci/cloud.sh azure sweep
+      - name: sweep what earlier runs left
+        if: ${{ !cancelled() }}
         run: ci/cloud.sh azure sweep

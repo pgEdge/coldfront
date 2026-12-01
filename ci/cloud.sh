@@ -18,8 +18,7 @@
 #                        earlier run is a failure, not a note.
 #
 # Everything it writes goes under one world-readable directory, because the
-# Lakekeeper container reads the token as another user, and the CLI containers
-# mount the same directory at the same path.
+# Lakekeeper container reads the token as another user.
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=ci/lib.sh
@@ -60,8 +59,7 @@ setup() {
     touch "$COLDFRONT_CI_PREFIXES"
     if [ "$CLOUD" = azure ]; then
         export COLDFRONT_AZURE_TOKEN_FILE="$TOKEN"
-        mkdir -p "$DIR/azure" && chmod 777 "$DIR/azure"
-        pull_image "$AZCLI_IMAGE" || exit 1
+        mkdir -p "$DIR/azure"
         az_login || { echo "cloud.sh: the federated login failed" >&2; exit 1; }
         echo "identity: $(azcli account show --query user.name 2>/dev/null || echo "$COLDFRONT_AZURE_CLIENT_ID")"
         return
@@ -83,7 +81,6 @@ EOF
     chmod 644 "$DIR/config"
     printf 'AWS_CONFIG_FILE=%s\nAWS_PROFILE=data\n' "$DIR/config" > "$DIR/cli.env"
     export COLDFRONT_CLI_ENV="$DIR/cli.env" COLDFRONT_AWS_TOKEN_FILE="$TOKEN"
-    pull_image "$S3CLI_IMAGE" || exit 1
     local arn; arn=$(s3cli sts get-caller-identity --query Arn --output text) || { echo "cloud.sh: the role chain failed" >&2; exit 1; }
     echo "identity: $arn"
 }

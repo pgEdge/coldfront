@@ -234,24 +234,18 @@ ERROR:  ? on a tiered or decoupled view needs its path or key as a constant, or 
 -- rewritten condition.
 EXPLAIN (COSTS OFF, VERBOSE)
 UPDATE public.events SET note = 'x' WHERE id = 7 AND data = '{"a": 1}';
-                                                                                             QUERY PLAN                                                                                              
------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Nested Loop
-   Output: h.id, h.ts, h.data, h.alt, h.note, h.j
-   CTE coldfront_hot
-     ->  Update on public._events
-           Output: _events.id, _events.ts, _events.data, _events.alt, _events.note, _events.j
-           ->  Seq Scan on public._events
-                 Output: 'x'::text, _events.ctid
-                 Filter: ((_events.id = 7) AND (_events.data = '{"a": 1}'::jsonb))
+                                                                                                 QUERY PLAN                                                                                                 
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Update on public._events
    CTE coldfront_cold
-     ->  Result
-           Output: _exec_iceberg_with_claim('ice.default.events'::text, 'UPDATE ice.default.events SET note = ''x''::text   WHERE ((id = 7) AND ((data)::text = (''{"a": 1}''::json)::text))'::text)
-   ->  CTE Scan on coldfront_hot h
-         Output: h.id, h.ts, h.data, h.alt, h.note, h.j
-   ->  CTE Scan on coldfront_cold c
-         Output: c._exec_iceberg_with_claim
-(15 rows)
+     ->  Update on coldfront._dummy_dml_target
+           ->  Seq Scan on coldfront._dummy_dml_target
+                 Output: _dummy_dml_target.anchor, _dummy_dml_target.ctid
+                 Filter: (_exec_dual_cold('ice.default.events'::text, 'UPDATE ice.default.events SET note = ''x''::text   WHERE ((id = 7) AND ((data)::text = (''{"a": 1}''::json)::text))'::text) IS NULL)
+   ->  Seq Scan on public._events
+         Output: 'x'::text, _events.ctid
+         Filter: ((_events.id = 7) AND (_events.data = '{"a": 1}'::jsonb))
+(9 rows)
 
 EXPLAIN (COSTS OFF, VERBOSE)
 UPDATE public.events SET ts = ts + interval '1 day' WHERE data = '{"a": 1}';

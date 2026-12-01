@@ -1389,7 +1389,117 @@ EOSQL
 }
 
 # ───────────────────────────────────────────────────────────────────────────
-# Story: TC-286, json and jsonb values. A jsonb string, a JSON null beside a SQL
+# Story: TC-286, a mixed-tier UPDATE or DELETE (a time range that spans the
+# watermark) whose matching rows are all in the cold tier writes them. The
+# range leaves one hot partition, with a primary key and fresh statistics, so
+# the planner expects one hot row and the hot side matches none. TC-287, a
+# mixed-tier UPDATE the session does not parse again, a prepared statement or a
+# PL/pgSQL function's second call, commits inside a transaction block, also
+# after a cold-only write in that block, as does one nested in the WITH entry
+# of an INSERT.
+# ───────────────────────────────────────────────────────────────────────────
+story_mixed_write_cold_only_match() {
+    step "TC-286, TC-287: a mixed-tier write whose rows are all cold writes them"
+    _tcmx_cleanup() {
+        q "$HOST" "DROP TABLE IF EXISTS public.tcmx_log;" >/dev/null 2>&1
+        q "$HOST" "DROP FUNCTION IF EXISTS public.tcmx_set(text);" >/dev/null 2>&1
+        q "$HOST" "SELECT coldfront.drop_iceberg_table('public','tcmx', true);" >/dev/null 2>&1
+        q "$HOST" "DELETE FROM coldfront.tiered_views WHERE relname = 'tcmx'; DELETE FROM coldfront.archive_watermark WHERE table_name='tcmx'; DELETE FROM coldfront.partition_config WHERE table_name='tcmx';" >/dev/null 2>&1
+        q "$HOST" "DROP VIEW IF EXISTS public.tcmx CASCADE;" >/dev/null 2>&1
+        q "$HOST" "DROP TABLE IF EXISTS public._tcmx CASCADE;" >/dev/null 2>&1
+        q "$HOST" "DROP TABLE IF EXISTS public.tcmx CASCADE;" >/dev/null 2>&1
+    }
+    trap _tcmx_cleanup RETURN
+    qf "$HOST" <<'EOSQL' >/dev/null
+CREATE TABLE public.tcmx (id bigint NOT NULL, ts timestamptz NOT NULL, note text,
+                          PRIMARY KEY (id, ts)) PARTITION BY RANGE (ts);
+DO $do$ DECLARE m date; BEGIN
+  FOREACH m IN ARRAY ARRAY[(date_trunc('month',now()) - interval '4 months')::date,
+                           (date_trunc('month',now()) - interval '1 month')::date] LOOP
+    EXECUTE format('CREATE TABLE public.%I PARTITION OF public.tcmx FOR VALUES FROM (%L) TO (%L)',
+                   'tcmx_p_' || to_char(m, 'YYYY_MM'), m, m + interval '1 month');
+  END LOOP; END $do$;
+INSERT INTO public.tcmx VALUES
+  (1, date_trunc('month',now()) - interval '4 months' + interval '3 days', 'cold'),
+  (2, date_trunc('month',now()) - interval '4 months' + interval '4 days', 'cold');
+INSERT INTO public.tcmx
+SELECT g, date_trunc('month',now()) - interval '1 month' + interval '1 day' + g * interval '1 second', 'hot'
+  FROM generate_series(10, 1009) g;
+EOSQL
+    if ! "$ARCHIVER" register --table tcmx --column ts --period monthly \
+            --hot-period "$(hot_days) days" >"$TMPD/tcmx.log" 2>&1; then
+        fail "TC-286: register tcmx (see $TMPD/tcmx.log)"; tail -5 "$TMPD/tcmx.log"; return
+    fi
+    if ! archive_only "schema_name='public' AND table_name='tcmx'" "$TMPD/tcmx.log"; then
+        fail "TC-286: archive tcmx (see $TMPD/tcmx.log)"; tail -5 "$TMPD/tcmx.log"; return
+    fi
+    q "$HOST" "ANALYZE public._tcmx;" >/dev/null
+    # Literal bounds, so the planner prunes the hot side to last month's
+    # partition: from the start of the archived month to the start of this one.
+    local lo hi range
+    lo=$(q "$HOST" "SELECT (date_trunc('month',now()) - interval '4 months')::text;")
+    hi=$(q "$HOST" "SELECT date_trunc('month',now())::text;")
+    range="ts >= '$lo' AND ts < '$hi'"
+    q "$HOST" "UPDATE public.tcmx SET note = 'updated' WHERE id = 1 AND $range;" >/dev/null
+    assert_eq "TC-286: a mixed-tier UPDATE of a row only the cold tier holds" "updated" \
+        "$(q "$HOST" "SELECT note FROM public.tcmx WHERE id = 1;")"
+    q "$HOST" "DELETE FROM public.tcmx WHERE id = 2 AND $range;" >/dev/null
+    assert_eq "TC-286: a mixed-tier DELETE of a row only the cold tier holds" "0" \
+        "$(q "$HOST" "SELECT count(*) FROM public.tcmx WHERE id = 2;")"
+    # Row 1 is cold and row 10 hot. Each session forces a generic plan and
+    # builds it outside the block, so the EXECUTE and the second call run a plan
+    # made in an earlier transaction without planning it again.
+    local both="SELECT string_agg(note, '|' ORDER BY id) FROM public.tcmx WHERE id IN (1, 10);"
+    qf "$HOST" <<'EOSQL' >/dev/null 2>&1
+SET plan_cache_mode = force_generic_plan;
+PREPARE tcmx_set(text) AS UPDATE public.tcmx SET note = $1 WHERE id IN (1, 10);
+EXECUTE tcmx_set('warm');
+BEGIN;
+EXECUTE tcmx_set('prepared');
+COMMIT;
+EOSQL
+    assert_eq "TC-287: a prepared mixed-tier UPDATE commits inside a transaction block" \
+        "prepared|prepared" "$(q "$HOST" "$both")"
+    qf "$HOST" <<'EOSQL' >/dev/null 2>&1
+SET plan_cache_mode = force_generic_plan;
+CREATE FUNCTION public.tcmx_set(t text) RETURNS void LANGUAGE plpgsql
+    AS $f$ BEGIN UPDATE public.tcmx SET note = t WHERE id IN (1, 10); END $f$;
+SELECT public.tcmx_set('first');
+BEGIN;
+SELECT public.tcmx_set('second');
+COMMIT;
+EOSQL
+    assert_eq "TC-287: a PL/pgSQL function's second mixed-tier UPDATE commits inside a transaction block" \
+        "second|second" "$(q "$HOST" "$both")"
+    # A cold-only write first, so the EXECUTE is planned in a block in which
+    # DuckDB has already written.
+    local cb
+    cb=$(q "$HOST" "SELECT ('$lo'::timestamptz + interval '4 days')::text;")
+    qf "$HOST" <<EOSQL >/dev/null 2>&1
+PREPARE tcmx_after(text) AS UPDATE public.tcmx SET note = \$1 WHERE id IN (1, 10);
+BEGIN;
+UPDATE public.tcmx SET note = 'cold' WHERE id = 1 AND ts < '$cb';
+EXECUTE tcmx_after('after');
+COMMIT;
+EOSQL
+    assert_eq "TC-287: a prepared mixed-tier UPDATE after a cold-only write in one transaction block commits" \
+        "after|after" "$(q "$HOST" "$both")"
+    # Nested in an INSERT's WITH entry, the write's cold half sits in the
+    # INSERT's WITH list, and the INSERT is planned after the cold-only write.
+    qf "$HOST" <<EOSQL >/dev/null 2>&1
+CREATE TABLE public.tcmx_log (n int);
+BEGIN;
+UPDATE public.tcmx SET note = 'cold' WHERE id = 1 AND ts < '$cb';
+WITH u AS (UPDATE public.tcmx SET note = 'nested' WHERE id IN (1, 10))
+INSERT INTO public.tcmx_log VALUES (1);
+COMMIT;
+EOSQL
+    assert_eq "TC-287: a mixed-tier UPDATE nested in an INSERT's WITH entry after a cold-only write in one transaction block commits" \
+        "nested|nested" "$(q "$HOST" "$both")"
+}
+
+# ───────────────────────────────────────────────────────────────────────────
+# Story: TC-288, json and jsonb values. A jsonb string, a JSON null beside a SQL
 # NULL, and a json document's own spelling read back unchanged whichever path
 # wrote them: the archive, a tiered INSERT through the cold sink, through the
 # stream and through the stream's fallback to the sink, a cross-tier move each
@@ -1397,7 +1507,7 @@ EOSQL
 # parameters, and a decoupled INSERT.
 # ───────────────────────────────────────────────────────────────────────────
 story_json_values() {
-    step "TC-286: json and jsonb values read back unchanged whichever path wrote them"
+    step "TC-288: json and jsonb values read back unchanged whichever path wrote them"
     local cold="ts < date_trunc('month',now()) - interval '3 months'"
     local hot="date_trunc('month',now()) - interval '1 month'"
     local m4="date_trunc('month',now()) - interval '4 months'"
@@ -1438,10 +1548,10 @@ INSERT INTO public.tcjs
 EOSQL
     if ! "$ARCHIVER" register --table tcjs --column ts --period monthly \
             --hot-period "$(hot_days) days" >"$TMPD/tcjs.log" 2>&1; then
-        fail "TC-286: register tcjs (see $TMPD/tcjs.log)"; tail -5 "$TMPD/tcjs.log"; return
+        fail "TC-288: register tcjs (see $TMPD/tcjs.log)"; tail -5 "$TMPD/tcjs.log"; return
     fi
     if ! archive_only "schema_name='public' AND table_name='tcjs'" "$TMPD/tcjs.log"; then
-        fail "TC-286: archive tcjs (see $TMPD/tcjs.log)"; tail -5 "$TMPD/tcjs.log"; return
+        fail "TC-288: archive tcjs (see $TMPD/tcjs.log)"; tail -5 "$TMPD/tcjs.log"; return
     fi
     local want m4lit hotlit
     want=$(q "$HOST" "SELECT doc, raw FROM public.tcjs_expect ORDER BY k;")
@@ -1455,53 +1565,53 @@ EOSQL
     # hot_rows|cold_rows. The sink counts its cold rows and the stream leaves
     # the count to DuckDB, so the row tells which of the two wrote them.
     _tcjs_put() { q "$HOST" "INSERT INTO public.tcjs SELECT $1 + k, '$2', doc, raw FROM public.tcjs_expect;"; }
-    assert_eq "TC-286: archived rows read back unchanged" "$want" "$(_tcjs_rows 0)"
-    assert_eq "TC-286: and they left the hot table" "0" "$(q "$HOST" "SELECT count(*) FROM public._tcjs WHERE id <= 6;")"
-    assert_eq "TC-286: an INSERT that calls now() writes its cold rows through the sink" "0|6" \
+    assert_eq "TC-288: archived rows read back unchanged" "$want" "$(_tcjs_rows 0)"
+    assert_eq "TC-288: and they left the hot table" "0" "$(q "$HOST" "SELECT count(*) FROM public._tcjs WHERE id <= 6;")"
+    assert_eq "TC-288: an INSERT that calls now() writes its cold rows through the sink" "0|6" \
         "$(q "$HOST" "INSERT INTO public.tcjs SELECT 10 + k, $m4 + interval '5 days', doc, raw FROM public.tcjs_expect;")"
-    assert_eq "TC-286: and the sink's rows read back unchanged" "$want" "$(_tcjs_rows 10)"
-    assert_eq "TC-286: an INSERT at a literal timestamp streams its cold rows" "0|" "$(_tcjs_put 20 "$m4lit")"
-    assert_eq "TC-286: and the streamed rows read back unchanged" "$want" "$(_tcjs_rows 20)"
+    assert_eq "TC-288: and the sink's rows read back unchanged" "$want" "$(_tcjs_rows 10)"
+    assert_eq "TC-288: an INSERT at a literal timestamp streams its cold rows" "0|" "$(_tcjs_put 20 "$m4lit")"
+    assert_eq "TC-288: and the streamed rows read back unchanged" "$want" "$(_tcjs_rows 20)"
     # A second table-reading INSERT in one READ COMMITTED transaction falls
     # back to the sink, which reads the stream's projection in this session.
-    assert_eq "TC-286: the second INSERT of a transaction falls back to the sink" "0|"$'\n'"0|6" \
+    assert_eq "TC-288: the second INSERT of a transaction falls back to the sink" "0|"$'\n'"0|6" \
         "$(q "$HOST" "BEGIN; INSERT INTO public.tcjs SELECT 60 + k, '$m4lit', doc, raw FROM public.tcjs_expect; INSERT INTO public.tcjs SELECT 70 + k, '$m4lit', doc, raw FROM public.tcjs_expect; COMMIT;" | grep -F '|')"
-    assert_eq "TC-286: and its rows read back unchanged" "$want" "$(_tcjs_rows 70)"
+    assert_eq "TC-288: and its rows read back unchanged" "$want" "$(_tcjs_rows 70)"
     _tcjs_put 30 "$m4lit" >/dev/null
     q "$HOST" "UPDATE public.tcjs SET ts = $hot + interval '5 days' WHERE id BETWEEN 31 AND 36;" >/dev/null
-    assert_eq "TC-286: rows moved to the hot tier read back unchanged" "$want" "$(_tcjs_rows 30)"
-    assert_eq "TC-286: and they are hot" "6" "$(q "$HOST" "SELECT count(*) FROM public._tcjs WHERE id BETWEEN 31 AND 36;")"
+    assert_eq "TC-288: rows moved to the hot tier read back unchanged" "$want" "$(_tcjs_rows 30)"
+    assert_eq "TC-288: and they are hot" "6" "$(q "$HOST" "SELECT count(*) FROM public._tcjs WHERE id BETWEEN 31 AND 36;")"
     _tcjs_put 40 "$hotlit" >/dev/null
     q "$HOST" "UPDATE public.tcjs SET ts = $m4 + interval '8 days' WHERE id BETWEEN 41 AND 46;" >/dev/null
-    assert_eq "TC-286: rows moved to the cold tier read back unchanged" "$want" "$(_tcjs_rows 40)"
-    assert_eq "TC-286: and they are cold" "0" "$(q "$HOST" "SELECT count(*) FROM public._tcjs WHERE id BETWEEN 41 AND 46;")"
+    assert_eq "TC-288: rows moved to the cold tier read back unchanged" "$want" "$(_tcjs_rows 40)"
+    assert_eq "TC-288: and they are cold" "0" "$(q "$HOST" "SELECT count(*) FROM public._tcjs WHERE id BETWEEN 41 AND 46;")"
     _tcjs_put 50 "$m4lit" >/dev/null
     q "$HOST" "UPDATE public.tcjs SET ts = $m4 + interval '9 days' WHERE id BETWEEN 51 AND 56;" >/dev/null
-    assert_eq "TC-286: rows moved within the cold tier read back unchanged" "$want" "$(_tcjs_rows 50)"
-    assert_eq "TC-286: and they have the new timestamp" "6" \
+    assert_eq "TC-288: rows moved within the cold tier read back unchanged" "$want" "$(_tcjs_rows 50)"
+    assert_eq "TC-288: and they have the new timestamp" "6" \
         "$(q "$HOST" "SELECT count(*) FROM public.tcjs WHERE id BETWEEN 51 AND 56 AND ts = $m4 + interval '9 days';")"
     q "$HOST" "UPDATE public.tcjs SET doc = '\"xyz\"', raw = '\"x  y\"' WHERE $cold AND id = 1;" >/dev/null
-    assert_eq "TC-286: a cold UPDATE writes constants" '"xyz"|"x  y"' \
+    assert_eq "TC-288: a cold UPDATE writes constants" '"xyz"|"x  y"' \
         "$(q "$HOST" "SELECT doc, raw FROM public.tcjs WHERE id = 1;")"
     q "$HOST" "PREPARE tcjs_set(jsonb, json) AS UPDATE public.tcjs SET doc = \$1, raw = \$2 WHERE $cold AND id = 2; EXECUTE tcjs_set('\"p q\"', '{\"z\":1,  \"a\":2}');" >/dev/null
-    assert_eq "TC-286: a cold UPDATE writes bound parameters" '"p q"|{"z":1,  "a":2}' \
+    assert_eq "TC-288: a cold UPDATE writes bound parameters" '"p q"|{"z":1,  "a":2}' \
         "$(q "$HOST" "SELECT doc, raw FROM public.tcjs WHERE id = 2;")"
     q "$HOST" "PREPARE tcjs_set(jsonb, json) AS UPDATE public.tcjs SET doc = \$1, raw = \$2 WHERE $cold AND id = 5; EXECUTE tcjs_set('null', 'null');" >/dev/null
-    assert_eq "TC-286: and a JSON null in each" 'null|null' \
+    assert_eq "TC-288: and a JSON null in each" 'null|null' \
         "$(q "$HOST" "SELECT doc, raw FROM public.tcjs WHERE id = 5;")"
     q "$HOST" "SELECT coldfront.create_iceberg_table('public', 'tcjs_dec', '[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"doc\",\"type\":\"jsonb\"},{\"name\":\"raw\",\"type\":\"json\"}]'::jsonb);
                INSERT INTO public.tcjs_dec SELECT k, doc, raw FROM public.tcjs_expect;" >/dev/null
-    assert_eq "TC-286: a decoupled INSERT" "$want" "$(q "$HOST" "SELECT doc, raw FROM public.tcjs_dec ORDER BY id;")"
+    assert_eq "TC-288: a decoupled INSERT" "$want" "$(q "$HOST" "SELECT doc, raw FROM public.tcjs_dec ORDER BY id;")"
 }
 
 # ───────────────────────────────────────────────────────────────────────────
-# Story: TC-287, the jsonb text a cold write stores. A read compares stored
+# Story: TC-289, the jsonb text a cold write stores. A read compares stored
 # jsonb as the text PostgreSQL renders, so a cold write takes only a value that
 # is that text already: a constant, a parameter or a jsonb column. Any other
 # value is refused. Each check reads the VARCHAR the Iceberg table holds.
 # ───────────────────────────────────────────────────────────────────────────
 story_jsonb_write_form() {
-    step "TC-287: a cold write stores jsonb as the text PostgreSQL renders"
+    step "TC-289: a cold write stores jsonb as the text PostgreSQL renders"
     local cold="ts < date_trunc('month',now()) - interval '3 months'"
     local hot="ts >= date_trunc('month',now()) - interval '2 months'"
     local refused='takes only a constant, a parameter or a jsonb column in a cold write'
@@ -1537,10 +1647,10 @@ INSERT INTO public.tcjw_src VALUES (1, 'b', '{"s": [1, 2]}'), (2, 'a', '{"s": [3
 EOSQL
     if ! "$ARCHIVER" register --table tcjw --column ts --period monthly \
             --hot-period "$(hot_days) days" >"$TMPD/tcjw.log" 2>&1; then
-        fail "TC-287: register tcjw (see $TMPD/tcjw.log)"; tail -5 "$TMPD/tcjw.log"; return
+        fail "TC-289: register tcjw (see $TMPD/tcjw.log)"; tail -5 "$TMPD/tcjw.log"; return
     fi
     if ! archive_only "schema_name='public' AND table_name='tcjw'" "$TMPD/tcjw.log"; then
-        fail "TC-287: archive tcjw (see $TMPD/tcjw.log)"; tail -5 "$TMPD/tcjw.log"; return
+        fail "TC-289: archive tcjw (see $TMPD/tcjw.log)"; tail -5 "$TMPD/tcjw.log"; return
     fi
     # The VARCHAR the Iceberg table $1 holds in doc for row $2.
     _tcjw_stored() { q "$HOST" "SELECT coldfront.ensure_attached(); SELECT r['doc']::text FROM duckdb.query('SELECT doc FROM ice.public.$1 WHERE id = $2') r;" | tail -1; }
@@ -1550,23 +1660,23 @@ EOSQL
     q "$HOST" "$upd alt WHERE $cold AND id = 2;" >/dev/null
     q "$HOST" "PREPARE tcjw_par(jsonb) AS $upd \$1 WHERE $cold AND id = 3; EXECUTE tcjw_par('{\"b\":1,   \"a\":2}');" >/dev/null
     q "$HOST" "$upd '{\"a\": 2,\"b\":1}' WHERE $cold AND id = 4;" >/dev/null
-    assert_eq "TC-287: a constant, another jsonb column and a parameter are stored as PostgreSQL renders them" \
+    assert_eq "TC-289: a constant, another jsonb column and a parameter are stored as PostgreSQL renders them" \
         '{"x": 2, "y": 1}|{"z": 1}|{"a": 2, "b": 1}' "$(_tcjw_stored tcjw 1)|$(_tcjw_stored tcjw 2)|$(_tcjw_stored tcjw 3)"
-    assert_eq "TC-287: the stored values compare and group as jsonb does" "2|1" \
+    assert_eq "TC-289: the stored values compare and group as jsonb does" "2|1" \
         "$(q "$HOST" "SELECT count(*), count(DISTINCT doc) FROM public.tcjw WHERE doc = '{\"b\":1,\"a\":2}';")"
 
     before=$(q "$HOST" "$rows")
-    assert_err "TC-287: a built object is refused" "$refused" \
+    assert_err "TC-289: a built object is refused" "$refused" \
         "$(q_may "$HOST" "$upd jsonb_build_object('b', 1) WHERE $cold AND id = 1;")"
-    assert_err "TC-287: the || operator on the row's document is refused" "$refused" \
+    assert_err "TC-289: the || operator on the row's document is refused" "$refused" \
         "$(q_may "$HOST" "$upd doc || '{\"x\": 1}' WHERE $cold AND id = 1;")"
-    assert_err "TC-287: a json column's text is refused" "$refused" \
+    assert_err "TC-289: a json column's text is refused" "$refused" \
         "$(q_may "$HOST" "$upd raw WHERE $cold AND id = 1;")"
-    assert_err "TC-287: an UPDATE of both tiers with a built value is refused" "$refused" \
+    assert_err "TC-289: an UPDATE of both tiers with a built value is refused" "$refused" \
         "$(q_may "$HOST" "$upd jsonb_build_object('both', id) WHERE id IN (1, 11);")"
-    assert_eq "TC-287: the refused statements changed nothing" "$before" "$(q "$HOST" "$rows")"
+    assert_eq "TC-289: the refused statements changed nothing" "$before" "$(q "$HOST" "$rows")"
     q "$HOST" "$upd doc || '{\"x\": 1}' WHERE $hot AND id = 11;" >/dev/null
-    assert_eq "TC-287: on the hot tier PostgreSQL computes the value" '{"k": 1, "x": 1}' \
+    assert_eq "TC-289: on the hot tier PostgreSQL computes the value" '{"k": 1, "x": 1}' \
         "$(q "$HOST" "SELECT doc FROM public._tcjw WHERE id = 11;")"
 
     # A cold write's condition compares jsonb as a read DuckDB runs does, so it
@@ -1574,29 +1684,29 @@ EOSQL
     # jsonb in it is refused.
     q "$HOST" "UPDATE public.tcjw SET alt = '{\"m\": 1}' WHERE $cold AND doc = '{\"b\":1,\"a\":2}';" >/dev/null
     q "$HOST" "UPDATE public.tcjw SET alt = '{\"m\": 2}' WHERE $cold AND doc -> 'x' = '2';" >/dev/null
-    assert_eq "TC-287: a cold UPDATE whose condition compares a stored document, and one DuckDB computes" "3,4|1" \
+    assert_eq "TC-289: a cold UPDATE whose condition compares a stored document, and one DuckDB computes" "3,4|1" \
         "$(q "$HOST" "SELECT string_agg(id::text, ',' ORDER BY id) FROM public.tcjw WHERE alt = '{\"m\": 1}';")|$(q "$HOST" "SELECT string_agg(id::text, ',' ORDER BY id) FROM public.tcjw WHERE alt = '{\"m\": 2}';")"
-    assert_err "TC-287: a cold DELETE that orders jsonb values is refused" "on a jsonb value is not supported" \
+    assert_err "TC-289: a cold DELETE that orders jsonb values is refused" "on a jsonb value is not supported" \
         "$(q_may "$HOST" "DELETE FROM public.tcjw WHERE $cold AND doc > '9';")"
 
     # A decoupled table takes the same rule.
     q "$HOST" "SELECT coldfront.create_iceberg_table('public', 'tcjw_dec', '[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"doc\",\"type\":\"jsonb\"}]'::jsonb);
                INSERT INTO public.tcjw_dec VALUES (1, '{\"b\":1,   \"a\":2}');
                INSERT INTO public.tcjw_dec SELECT id + 10, doc FROM public.tcjw_src;" >/dev/null
-    assert_eq "TC-287: a decoupled INSERT of a constant and of a PostgreSQL table's jsonb column" '{"a": 2, "b": 1}|{"s": [1, 2]}' \
+    assert_eq "TC-289: a decoupled INSERT of a constant and of a PostgreSQL table's jsonb column" '{"a": 2, "b": 1}|{"s": [1, 2]}' \
         "$(_tcjw_stored tcjw_dec 1)|$(_tcjw_stored tcjw_dec 11)"
-    assert_err "TC-287: a decoupled INSERT of a built value is refused" "$refused" \
+    assert_err "TC-289: a decoupled INSERT of a built value is refused" "$refused" \
         "$(q_may "$HOST" "INSERT INTO public.tcjw_dec VALUES (2, jsonb_build_object('b', 1));")"
-    assert_err "TC-287: a decoupled INSERT that builds the value from a source row is refused" "$refused" \
+    assert_err "TC-289: a decoupled INSERT that builds the value from a source row is refused" "$refused" \
         "$(q_may "$HOST" "INSERT INTO public.tcjw_dec SELECT id + 20, jsonb_build_object('k', k) FROM public.tcjw_src;")"
-    assert_eq "TC-287: the decoupled table holds the rows written and no other" "1,11,12" \
+    assert_eq "TC-289: the decoupled table holds the rows written and no other" "1,11,12" \
         "$(q "$HOST" "SELECT string_agg(id::text, ',' ORDER BY id) FROM public.tcjw_dec;")"
     # PostgreSQL 17 is the first to run a MERGE on a view.
     if [ "$(q "$HOST" "SHOW server_version_num;")" -ge 170000 ]; then
         q "$HOST" "MERGE INTO public.tcjw_dec d USING public.tcjw_src s ON d.id = s.id
                    WHEN MATCHED THEN UPDATE SET doc = s.doc;" >/dev/null
-        assert_eq "TC-287: a MERGE writes a source table's jsonb column as it is" '{"s": [1, 2]}' "$(_tcjw_stored tcjw_dec 1)"
-        assert_err "TC-287: a MERGE that builds the value is refused" "$refused" \
+        assert_eq "TC-289: a MERGE writes a source table's jsonb column as it is" '{"s": [1, 2]}' "$(_tcjw_stored tcjw_dec 1)"
+        assert_err "TC-289: a MERGE that builds the value is refused" "$refused" \
             "$(q_may "$HOST" "MERGE INTO public.tcjw_dec d USING public.tcjw_src s ON d.id = s.id WHEN MATCHED THEN UPDATE SET doc = jsonb_build_object('k', s.k);")"
     fi
 }
@@ -2921,7 +3031,7 @@ SQL
 # end-to-end test of both plpgsql behaviours: plpgsql variable refs become $N
 # bound params (Cause 1, kept live via format()), and the rewrite is a
 # DML-tagged statement plpgsql accepts rather than a bare SELECT (Cause 2, the
-# coldfront._dummy_dml_target carrier, used in the in-plpgsql case alone). Runs
+# coldfront._dummy_dml_target carrier). Runs
 # on every backend and topology. Cold = m4 (< the start-of-now-1mo cutoff).
 # ───────────────────────────────────────────────────────────────────────────
 story_writes_plpgsql() {
@@ -2967,7 +3077,7 @@ EOSQL
 # ───────────────────────────────────────────────────────────────────────────
 # Story 6b — Concurrency × mixed-tier: parallel dual-tier UPDATEs (each spanning
 # hot + cold via an ambiguous predicate) all land with no 409. The dual CTE's
-# cold leg is coldfront._exec_iceberg_with_claim (emit_dual), the same bakery as
+# cold leg is coldfront._exec_dual_cold (emit_dual), through the same bakery as
 # single cold writes — so concurrent mixed writers serialize on the cold commit
 # (advisory lock in vanilla). Self-contained: seeds 4 groups, each 1 hot (Apr,
 # still hot here) + 1 cold (Jan) row, then updates the 4 groups concurrently.
@@ -2986,7 +3096,7 @@ EOSQL
     rm -f $TMPD/mix.* 2>/dev/null
     for k in 0 1 2 3; do
         # status-only predicate ⇒ TIER_AMBIGUOUS ⇒ dual-tier CTE (hot UPDATE +
-        # cold _exec_iceberg_with_claim). Disjoint groups ⇒ no hot-row lock
+        # cold _exec_dual_cold). Disjoint groups ⇒ no hot-row lock
         # contention; the cold legs contend on the bakery and serialize.
         q "$HOST" "UPDATE events SET status='mixdone' WHERE status='mixseed${k}';" >$TMPD/mix.$k 2>&1 &
         pids+=("$!")
@@ -3861,7 +3971,7 @@ EOSQL
 # ───────────────────────────────────────────────────────────────────────────
 story_mixed_write_rule() {
     step "TC-211: a cold-only write and a PostgreSQL write cannot share a transaction block"
-    local cut cold hot O1 O2 O3
+    local cut cold hot O1 O2 O3 O4
     cut=$(q "$HOST" "SELECT cutoff_time FROM coldfront.archive_watermark WHERE table_name = 'events';")
     cold=$(q "$HOST" "SELECT '$cut'::timestamptz - interval '3 days';")
     hot=$(q "$HOST" "SELECT '$cut'::timestamptz + interval '1 day';")
@@ -3896,6 +4006,15 @@ SELECT 'AFTER:' || string_agg(status, ',' ORDER BY status) FROM events WHERE sta
 EOSQL
 )
     assert_eq "TC-211: with duckdb.unsafe_allow_mixed_transactions on, the same block commits both writes" "tc211_c3,tc211_h3" "$(extract AFTER "$O3")"
+    O4=$(qf "$HOST" 2>&1 <<EOSQL
+BEGIN;
+UPDATE events SET status = 'tc211_c4' WHERE status = 'tc211_c3' AND ts < '$cut';
+UPDATE events SET status = 'tc211_4' WHERE status IN ('tc211_c4', 'tc211_h3');
+COMMIT;
+SELECT 'AFTER:' || string_agg(status, ',' ORDER BY status) FROM events WHERE status LIKE 'tc211%';
+EOSQL
+)
+    assert_eq "TC-211: a dual-tier UPDATE after a cold-only write in one transaction block commits both" "tc211_4,tc211_4" "$(extract AFTER "$O4")"
     q "$HOST" "DELETE FROM events WHERE status LIKE 'tc211%' AND ts < '$cut';" >/dev/null 2>&1
     q "$HOST" "DELETE FROM events WHERE status LIKE 'tc211%' AND ts >= '$cut';" >/dev/null 2>&1
 }
@@ -5924,10 +6043,24 @@ story_app_privilege() {
     assert_eq "grant_app_access('japp') succeeds (one call)" "" "$(echo "$onboard" | grep -iE 'error' || true)"
     assert_eq "app role is NOT a superuser"           "off" "$(q "$HOST" "SET ROLE japp; SELECT current_setting('is_superuser');" | tail -1)"
     assert_eq "app role lacks pg_read_server_files"   "f"   "$(q "$HOST" "SELECT pg_has_role('japp','pg_read_server_files','MEMBER');")"
+    # The carrier's one row makes a dual-tier write's cold half run once, so the
+    # role can neither add a row nor remove it (each statement touches none).
+    local denied
+    denied=$( { q_may "$HOST" "SET ROLE japp; INSERT INTO coldfront._dummy_dml_target SELECT true WHERE false;"
+                q_may "$HOST" "SET ROLE japp; DELETE FROM coldfront._dummy_dml_target WHERE false;"; } \
+              | grep -c 'permission denied' || true)
+    assert_eq "app role can neither add nor remove the dual-write carrier's row" "2" "$denied"
     assert_eq "app role reads tiered hot+cold (== superuser)" "$total" "$(q "$HOST" "SET ROLE japp; SELECT count(*) FROM events;" | tail -1)"
     q "$HOST" "SET ROLE japp; INSERT INTO events (ts,status,data) VALUES (date_trunc('month',now()) - interval '4 months' + interval '17 days' + interval '9 hours','japp_priv','{}');" >/dev/null 2>&1
     assert_eq "app role cold write landed (read-your-write)" "1" "$(q "$HOST" "SELECT count(*) FROM events WHERE status='japp_priv';")"
-    q "$HOST" "DELETE FROM events WHERE status='japp_priv';" >/dev/null 2>&1
+    # No bound on ts makes a dual-tier write: the hot UPDATE is the statement, so
+    # its tag counts hot rows (none match), and the cold half runs through
+    # coldfront._dummy_dml_target, which grant_app_access opens to the role.
+    assert_eq "app role dual-tier UPDATE reports UPDATE n, counting hot rows" "UPDATE 0" \
+        "$(q "$HOST" "SET ROLE japp; UPDATE public.events SET status = 'japp_dual' WHERE status = 'japp_priv';" | tail -1)"
+    assert_eq "app role dual-tier UPDATE changed the cold row" "1" \
+        "$(q "$HOST" "SELECT count(*) FROM public.events WHERE status = 'japp_dual';")"
+    q "$HOST" "DELETE FROM events WHERE status IN ('japp_priv', 'japp_dual');" >/dev/null 2>&1
 
     if [ "$MESH" = 1 ] && [ -n "${PEERS:-}" ]; then
         local PARR p1; read -ra PARR <<< "$PEERS"; p1="${PARR[0]}"
@@ -8635,8 +8768,9 @@ if [ "$MODE" = "tiered" ]; then
     story_unstorable_values # TC-231..TC-237: NaN and infinity refused where they are written
     story_arrays            # TC-238..TC-251: arrays tier as Iceberg lists
     story_whitespace_in_value # TC-273: a literal's tabs and newlines survive every rewritten write
-    story_json_values       # TC-286: json and jsonb values read back unchanged on every write path
-    story_jsonb_write_form  # TC-287: a cold write stores jsonb as the text PostgreSQL renders
+    story_mixed_write_cold_only_match # TC-286, TC-287: a mixed-tier write whose rows are all cold writes them
+    story_json_values       # TC-288: json and jsonb values read back unchanged on every write path
+    story_jsonb_write_form  # TC-289: a cold write stores jsonb as the text PostgreSQL renders
     story_vector            # embeddings: vector → list<float> over all three cold-write paths
     story_writes
     story_compaction        # iceberg-go RewriteDataFiles; the manifest-list

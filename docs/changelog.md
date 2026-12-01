@@ -61,6 +61,9 @@ this project adheres to
   that a read with the same condition returns.
 - `ALTER TABLE` refuses to change a column of a tiered or decoupled table to
   `jsonb`, because the cold rows keep the text they were written in.
+- A top-level dual-tier `UPDATE` or `DELETE` reports its own command tag with
+  the hot rows it changed (`UPDATE n`, `DELETE n`) and returns no result set.
+  The statement reported `SELECT n` and returned the hot rows it changed.
 
 ### Fixed
 
@@ -79,6 +82,17 @@ this project adheres to
 - `jsonb_build_object` and `json_build_object` accept a string literal as a
   value on a read that DuckDB runs, which failed with
   `could not determine polymorphic type because input has type unknown`.
+- A top-level dual-tier `UPDATE` or `DELETE` could skip its cold half without
+  an error when no hot row matched, so a row in the cold tier stayed
+  unchanged. The planner's join order decided whether the cold half ran. For
+  example, a primary-key lookup with a time range that spans the watermark
+  and leaves a single hot partition lost the write. The cold half now runs in
+  a data-modifying `WITH` entry, which PostgreSQL always runs to completion.
+- A dual-tier `UPDATE` or `DELETE` run from a prepared statement, or from a
+  PL/pgSQL function already called in an earlier transaction, failed at
+  `COMMIT` inside a transaction block with "Writing to DuckDB and Postgres
+  tables in the same transaction block is not supported", and both tiers
+  rolled back.
 
 ## [1.0.0-beta4] - 2026-11-17
 
