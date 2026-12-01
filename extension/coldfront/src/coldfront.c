@@ -110,6 +110,7 @@
 #include "utils/timeout.h"
 #include "utils/timestamp.h"
 #include "utils/typcache.h"
+#include "utils/varlena.h"
 #include "fmgr.h"
 #include "libpq-fe.h"
 
@@ -3076,16 +3077,19 @@ cf_cold_query(Query *query)
 /* Deparse the cold half of a write with pg_duckdb's schema on search_path, so a
  * pg_duckdb function the read rewrite calls deparses by the bare name DuckDB
  * knows. The schema goes last: a name the caller's path already resolves keeps
- * the spelling it deparses with. */
+ * the spelling it deparses with. A path that names no schema becomes the schema
+ * alone, since a list cannot start with a comma. */
 static void
 cf_deparse_cold(Query *cold, DeparseResult *dr)
 {
-    int nest = NewGUCNestLevel();
+    int         nest = NewGUCNestLevel();
+    const char *path = GetConfigOption("search_path", false, false);
+    const char *duck = quote_identifier(get_namespace_name(get_extension_schema(
+                           get_extension_oid("pg_duckdb", false))));
+    List       *names;
 
-    (void) set_config_option("search_path",
-                             psprintf("%s, %s", GetConfigOption("search_path", false, false),
-                                      quote_identifier(get_namespace_name(get_extension_schema(
-                                          get_extension_oid("pg_duckdb", false))))),
+    (void) SplitIdentifierString(pstrdup(path), ',', &names);
+    (void) set_config_option("search_path", names ? psprintf("%s, %s", path, duck) : duck,
                              PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
     deparse_and_find_prefix(cold, dr);
     AtEOXact_GUC(true, nest);
