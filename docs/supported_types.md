@@ -209,7 +209,8 @@ a comparison must be one of the following values:
 - a `CASE` or `COALESCE` that picks one of those values.
 
 A join, a sub-select or a common table expression (CTE) can supply any of
-those values. ColdFront refuses the comparison of any other value with an
+those values, unless the sub-select or CTE is a set operation such as
+`UNION ALL`. ColdFront refuses the comparison of any other value with an
 error. The refused values include:
 
 - a `::jsonb` cast of text or of a `json` column.
