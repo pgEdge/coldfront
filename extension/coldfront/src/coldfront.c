@@ -1578,18 +1578,52 @@ cf_is_duckdb_table(Oid relid)
     return duck;
 }
 
+static bool cf_jsonb_rendered(Node *e, List *qs, bool sorted);
+
+/* True for the json value the #> rewrite builds over a jsonb document whose keys
+ * are in jsonb's order (cf_json_path): pg_duckdb's json_extract of the document or
+ * of such a value, and the COALESCE of two that reads a path element either way. */
+static bool
+cf_json_extracted(Node *j, List *qs)
+{
+    FuncExpr *f = (FuncExpr *) j;
+    ListCell *lc;
+
+    if (IsA(j, CoalesceExpr))
+    {
+        foreach(lc, ((CoalesceExpr *) j)->args)
+            if (!cf_json_extracted(lfirst(lc), qs))
+                return false;
+        return true;
+    }
+    if (!IsA(j, FuncExpr) || strcmp(get_func_name(f->funcid), "json_extract") != 0 ||  /* nosemgrep */
+        get_func_namespace(f->funcid) != get_extension_schema(get_extension_oid("pg_duckdb", false)))
+        return false;
+    j = strip_implicit_coercions(linitial(f->args));
+    /* The document is under its cast to the type json_extract takes. */
+    while (IsA(j, CoerceViaIO))
+        j = (Node *) ((CoerceViaIO *) j)->arg;
+    return exprType(j) == JSONBOID ? cf_jsonb_rendered(j, qs, true) : cf_json_extracted(j, qs);
+}
+
 /* True for a jsonb operand DuckDB receives in PostgreSQL's rendering: a constant or
  * a parameter; a column of a PostgreSQL table or of a registered view (ColdFront
  * writes the text PostgreSQL renders, and adoption refuses jsonb); a column of a
  * join, a grouping, a sub-select or a VALUES list that is one of these; and a CASE
- * or a COALESCE that returns one of these. qs: the query levels, innermost first. */
+ * or a COALESCE that returns one of these. With sorted, true as well for an
+ * operand that only has its object keys in jsonb's order, which DuckDB's json()
+ * keeps: what -> or #> extracts from such an operand, as written or as the read
+ * rewrite leaves it (cf_json_extracted), and such an operand as the column of a
+ * scalar sub-select or of a CTE. qs: the query levels, innermost first. */
 static bool
-cf_jsonb_rendered(Node *e, List *qs)
+cf_jsonb_rendered(Node *e, List *qs, bool sorted)
 {
     TieredViewInfo info;
     Var           *v;
     List          *at;
     RangeTblEntry *rte;
+    Query         *sub = NULL;
+    TargetEntry   *t;
     ListCell      *lc;
     char           kind;
 
@@ -1605,23 +1639,40 @@ cf_jsonb_rendered(Node *e, List *qs)
     if (IsA(e, CoalesceExpr))
     {
         foreach(lc, ((CoalesceExpr *) e)->args)
-            if (!cf_jsonb_rendered(lfirst(lc), qs))
+            if (!cf_jsonb_rendered(lfirst(lc), qs, sorted))
                 return false;
         return true;
     }
     if (IsA(e, CaseExpr))
     {
         foreach(lc, ((CaseExpr *) e)->args)
-            if (!cf_jsonb_rendered((Node *) lfirst_node(CaseWhen, lc)->result, qs))
+            if (!cf_jsonb_rendered((Node *) lfirst_node(CaseWhen, lc)->result, qs, sorted))
                 return false;
-        return cf_jsonb_rendered((Node *) ((CaseExpr *) e)->defresult, qs);
+        return cf_jsonb_rendered((Node *) ((CaseExpr *) e)->defresult, qs, sorted);
+    }
+    if (sorted && (IsA(e, OpExpr) || IsA(e, FuncExpr)))
+    {
+        Oid   f    = IsA(e, OpExpr) ? ((OpExpr *) e)->opfuncid : ((FuncExpr *) e)->funcid;
+        List *args = IsA(e, OpExpr) ? ((OpExpr *) e)->args : ((FuncExpr *) e)->args;
+
+        return (f == F_JSONB_OBJECT_FIELD || f == F_JSONB_ARRAY_ELEMENT || f == F_JSONB_EXTRACT_PATH) &&
+               cf_jsonb_rendered(linitial(args), qs, true);
+    }
+    if (sorted && IsA(e, CoerceViaIO))
+        return cf_json_extracted((Node *) ((CoerceViaIO *) e)->arg, qs);
+    if (sorted && IsA(e, SubLink) && ((SubLink *) e)->subLinkType == EXPR_SUBLINK)
+    {
+        sub = (Query *) ((SubLink *) e)->subselect;
+        return sub->setOperations == NULL &&
+               cf_jsonb_rendered((Node *) linitial_node(TargetEntry, sub->targetList)->expr,
+                                 lcons(sub, list_copy(qs)), true);
     }
     v = (Var *) e;
     if (!IsA(e, Var) || v->varattno <= 0 || v->varlevelsup >= list_length(qs))
         return false;
     at = list_copy_tail(qs, v->varlevelsup);
     if (v->varlevelsup == 0 && (e = cf_unwrap_group_var(linitial(at), e)) != (Node *) v)
-        return cf_jsonb_rendered(e, at);
+        return cf_jsonb_rendered(e, at, sorted);
     rte = rt_fetch(v->varno, ((Query *) linitial(at))->rtable);
     if (OidIsValid(rte->relid) && lookup_tiered_view(rte->relid, get_rel_name(rte->relid), &info))
         return true;
@@ -1632,130 +1683,47 @@ cf_jsonb_rendered(Node *e, List *qs)
             return (kind == RELKIND_RELATION || kind == RELKIND_PARTITIONED_TABLE ||
                     kind == RELKIND_MATVIEW) && !cf_is_duckdb_table(rte->relid);
         case RTE_JOIN:
-            return cf_jsonb_rendered(list_nth(rte->joinaliasvars, v->varattno - 1), at);
+            return cf_jsonb_rendered(list_nth(rte->joinaliasvars, v->varattno - 1), at, sorted);
         case RTE_VALUES:
             foreach(lc, rte->values_lists)
-                if (!cf_jsonb_rendered(list_nth(lfirst(lc), v->varattno - 1), at))
+                if (!cf_jsonb_rendered(list_nth(lfirst(lc), v->varattno - 1), at, sorted))
                     return false;
             return true;
+        case RTE_CTE:
+            /* The CTE is in the WITH list of the query ctelevelsup levels up. */
+            at = list_copy_tail(at, rte->ctelevelsup);
+            foreach(lc, sorted && at != NIL ? ((Query *) linitial(at))->cteList : NIL)
+                if (strcmp(lfirst_node(CommonTableExpr, lc)->ctename, rte->ctename) == 0)  /* nosemgrep */
+                    sub = (Query *) lfirst_node(CommonTableExpr, lc)->ctequery;
+            /* FALLTHROUGH */
         case RTE_SUBQUERY:
-            {
-                TargetEntry *t = get_tle_by_resno(rte->subquery->targetList, v->varattno);
-
-                return rte->subquery->setOperations == NULL && t != NULL &&
-                       cf_jsonb_rendered((Node *) t->expr, lcons(rte->subquery, at));
-            }
+            if (rte->rtekind == RTE_SUBQUERY)
+                sub = rte->subquery;
+            if (sub == NULL || sub->commandType != CMD_SELECT || sub->setOperations != NULL ||
+                (t = get_tle_by_resno(sub->targetList, v->varattno)) == NULL)
+                return false;
+            return cf_jsonb_rendered((Node *) t->expr, lcons(sub, at), sorted);
         default:
             return false;
     }
 }
 
-/* True if n is the text constant s. */
-static bool
-cf_is_text_const(Node *n, const char *s)
-{
-    Const *c = (Const *) n;
-
-    return IsA(n, Const) && c->consttype == TEXTOID && !c->constisnull &&
-           strcmp(TextDatumGetCString(c->constvalue), s) == 0;  /* nosemgrep */
-}
-
-/* True if n is the text of an object whose keys are in jsonb's order, as
- * cf_json_object builds it: concat('{', key, ':', value, ',', …, '}'), each key
- * to_json(k)::text and each value COALESCE(j::text, 'null') with j of a JSON type,
- * which hold one JSON value each. One pair has one order; the keys of several are
- * in jsonb's order when they are text constants that cf_jsonb_key_order returns
- * as they are. */
-static bool
-cf_is_sorted_object(Node *n)
-{
-    FuncExpr *cat = (FuncExpr *) n;
-    List     *pairs = NIL;
-    int       len;
-
-    cf_resolve_json_builder_oids();
-    if (!IsA(cat, FuncExpr) || cat->funcid != cf_concat_oid)
-        return false;
-    len = list_length(cat->args);
-    if ((len != 2 && len % 4 != 1) || !cf_is_text_const(linitial(cat->args), "{") ||
-        !cf_is_text_const(llast(cat->args), "}"))
-        return false;
-    for (int i = 1; i + 1 < len; i += 4)
-    {
-        CoerceViaIO  *key = (CoerceViaIO *) list_nth(cat->args, i);
-        CoalesceExpr *val = (CoalesceExpr *) list_nth(cat->args, i + 2);
-        CoerceViaIO  *j;
-        Node         *k;
-
-        if (!IsA(key, CoerceViaIO) || !IsA(key->arg, FuncExpr) ||
-            ((FuncExpr *) key->arg)->funcid != cf_to_json_oid ||
-            !cf_is_text_const(list_nth(cat->args, i + 1), ":") ||
-            !IsA(val, CoalesceExpr) || list_length(val->args) != 2 ||
-            !cf_is_text_const(lsecond(val->args), "null") ||
-            (i + 4 < len && !cf_is_text_const(list_nth(cat->args, i + 3), ",")))
-            return false;
-        j = (CoerceViaIO *) linitial(val->args);
-        k = linitial(((FuncExpr *) key->arg)->args);
-        if (!IsA(j, CoerceViaIO) ||
-            (exprType((Node *) j->arg) != JSONOID && exprType((Node *) j->arg) != JSONBOID) ||
-            (len > 5 && (!IsA(k, Const) || exprType(k) != TEXTOID)))
-            return false;
-        pairs = lappend(lappend(pairs, k), k);
-    }
-    return len <= 5 || equal(cf_jsonb_key_order(pairs), pairs);
-}
-
-/* True for a jsonb operand whose object keys DuckDB holds in the order written,
- * where jsonb sorts them: text or json cast to jsonb, alone or as a result of
- * COALESCE or CASE. The operand is as the read rewrite leaves it, so three of the
- * rewrite's own casts to jsonb are not such a cast: of a function's json result
- * (#>, jsonb_agg), of NULLIF, and of a built object with its keys in jsonb's
- * order (cf_is_sorted_object). A jsonb_build_object of several pairs with a key
- * that is not a constant is a built object without that order. */
-static bool
-cf_jsonb_keys_as_written(Node *x)
-{
-    CoerceViaIO *c = (CoerceViaIO *) x;
-    ListCell    *lc;
-
-    if (x == NULL)
-        return false;
-    if (IsA(x, CoalesceExpr))
-    {
-        foreach(lc, ((CoalesceExpr *) x)->args)
-            if (cf_jsonb_keys_as_written(lfirst(lc)))
-                return true;
-        return false;
-    }
-    if (IsA(x, CaseExpr))
-    {
-        foreach(lc, ((CaseExpr *) x)->args)
-            if (cf_jsonb_keys_as_written((Node *) lfirst_node(CaseWhen, lc)->result))
-                return true;
-        return cf_jsonb_keys_as_written((Node *) ((CaseExpr *) x)->defresult);
-    }
-    if (!IsA(x, CoerceViaIO) || c->resulttype != JSONBOID || IsA(c->arg, NullIfExpr))
-        return false;
-    if (exprType((Node *) c->arg) == JSONOID)
-        return !IsA(c->arg, FuncExpr) && !IsA(c->arg, CoalesceExpr);
-    return !cf_is_sorted_object((Node *) c->arg);
-}
-
 /* An operand in the form a jsonb comparison takes: x::text, or DuckDB's json(x).
- * json() keeps an object's keys in the order it finds them, so an operand with
- * its keys in the order written (cf_jsonb_keys_as_written) is refused. */
+ * json() keeps an object's keys in the order it finds them, so it takes only an
+ * operand with its keys in jsonb's order (cf_jsonb_rendered with sorted). Any
+ * other operand, such as text cast to jsonb or a built object, is refused. qs: the
+ * query levels of x. */
 static Node *
-cf_jsonb_operand(Node *x, bool as_text)
+cf_jsonb_operand(Node *x, bool as_text, List *qs)
 {
-    if (!as_text && cf_jsonb_keys_as_written(x))
+    if (!as_text && !cf_jsonb_rendered(x, qs, true))
         ereport(ERROR,
                 (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                 errmsg("coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object "
-                        "with a key that is not a constant, is not supported on a tiered or "
-                        "decoupled view"),
-                 errhint("This statement runs in DuckDB, which keeps the keys of such an object in "
-                         "the order written, where jsonb sorts them, so the object would not match "
-                         "an equal document.")));
+                 errmsg("coldfront: a jsonb comparison on a tiered or decoupled view takes a "
+                        "column, a constant, a parameter, or what -> or #> extracts from one"),
+                 errhint("This statement runs in DuckDB, which keeps an object's keys in the order "
+                         "written, where jsonb sorts them, so a value it casts, builds or aggregates "
+                         "would not match an equal document.")));
     return as_text ? cf_cast_via_io(x, TEXTOID) : cf_duck_call("json", list_make1(x));
 }
 
@@ -1763,9 +1731,9 @@ cf_jsonb_operand(Node *x, bool as_text)
 static Node *
 cf_json_compare(const char *op, Node *l, Node *r, List *qs)
 {
-    bool as_text = cf_jsonb_rendered(l, qs) && cf_jsonb_rendered(r, qs);
+    bool as_text = cf_jsonb_rendered(l, qs, false) && cf_jsonb_rendered(r, qs, false);
 
-    return cf_op(op, cf_jsonb_operand(l, as_text), cf_jsonb_operand(r, as_text));
+    return cf_op(op, cf_jsonb_operand(l, as_text, qs), cf_jsonb_operand(r, as_text, qs));
 }
 
 /* True for an operand PostgreSQL deparses from its surroundings and not as an
@@ -1851,13 +1819,14 @@ cf_jsonb_compare_sublink(SubLink *sl, List *qs)
          (((Query *) sl->subselect)->sortClause != NIL ||
           ((Query *) sl->subselect)->havingQual != NULL)))
         return false;
-    as_text = cf_jsonb_rendered(linitial(op->args), qs) &&
-              cf_jsonb_rendered((Node *) tle->expr, lcons(sl->subselect, list_copy(qs)));
-    tle->expr      = (Expr *) cf_jsonb_operand((Node *) tle->expr, as_text);
+    as_text = cf_jsonb_rendered(linitial(op->args), qs, false) &&
+              cf_jsonb_rendered((Node *) tle->expr, lcons(sl->subselect, list_copy(qs)), false);
+    tle->expr      = (Expr *) cf_jsonb_operand((Node *) tle->expr, as_text,
+                                               lcons(sl->subselect, list_copy(qs)));
     p->paramtype   = exprType((Node *) tle->expr);
     p->paramtypmod = -1;
     p->paramcollid = exprCollation((Node *) tle->expr);
-    sl->testexpr   = cf_op(cmp, cf_jsonb_operand(linitial(op->args), as_text), (Node *) p);
+    sl->testexpr   = cf_op(cmp, cf_jsonb_operand(linitial(op->args), as_text, qs), (Node *) p);
     return true;
 }
 
@@ -1872,7 +1841,7 @@ cf_jsonb_compare_case(CaseExpr *c, List *qs)
 
     if (c->arg == NULL || exprType((Node *) c->arg) != JSONBOID)
         return false;
-    as_text = cf_jsonb_rendered((Node *) c->arg, qs);
+    as_text = cf_jsonb_rendered((Node *) c->arg, qs, false);
     foreach(lc, c->args)
     {
         OpExpr *op = (OpExpr *) ((CaseWhen *) lfirst(lc))->expr;
@@ -1880,9 +1849,9 @@ cf_jsonb_compare_case(CaseExpr *c, List *qs)
         if (!IsA(op, OpExpr) || list_length(op->args) != 2 ||
             cf_jsonb_comparison(op->opfuncid) == NULL || !cf_is_placeholder(linitial(op->args)))
             return false;
-        as_text = as_text && cf_jsonb_rendered(lsecond(op->args), qs);
+        as_text = as_text && cf_jsonb_rendered(lsecond(op->args), qs, false);
     }
-    c->arg = (Expr *) cf_jsonb_operand((Node *) c->arg, as_text);
+    c->arg = (Expr *) cf_jsonb_operand((Node *) c->arg, as_text, qs);
     foreach(lc, c->args)
     {
         CaseWhen *w  = (CaseWhen *) lfirst(lc);
@@ -1893,7 +1862,7 @@ cf_jsonb_compare_case(CaseExpr *c, List *qs)
         t->typeMod   = -1;
         t->collation = exprCollation((Node *) c->arg);
         w->expr = (Expr *) cf_op(cf_jsonb_comparison(op->opfuncid), (Node *) t,
-                                 cf_jsonb_operand(lsecond(op->args), as_text));
+                                 cf_jsonb_operand(lsecond(op->args), as_text, qs));
     }
     return true;
 }
@@ -1989,7 +1958,7 @@ cf_jsonb_group_key(List *group, List *tlist, List *qs)
     {
         Node *e = (Node *) get_sortgroupclause_expr(lfirst_node(SortGroupClause, lc), tlist);
 
-        if (cf_holds_jsonb(e) && !cf_jsonb_rendered(e, qs))
+        if (cf_holds_jsonb(e) && !cf_jsonb_rendered(e, qs, false))
             return true;
     }
     return false;
@@ -2031,7 +2000,7 @@ cf_refuse_jsonb_setop(Node *n, bool compares, List *qs)
 
         if (!t->resjunk && cf_holds_jsonb((Node *) t->expr) &&
             (sub->setOperations != NULL ||
-             !cf_jsonb_rendered((Node *) t->expr, lcons(sub, list_copy(qs)))))
+             !cf_jsonb_rendered((Node *) t->expr, lcons(sub, list_copy(qs)), false)))
             cf_refuse_jsonb_group("UNION, INTERSECT or EXCEPT");
     }
 }
@@ -3053,7 +3022,7 @@ cf_refuse_unrendered_jsonb(Query *query)
             TargetEntry *tle = lfirst_node(TargetEntry, lt);
 
             if (!tle->resjunk && getBaseType(get_atttype(relid, tle->resno)) == JSONBOID &&
-                !cf_jsonb_rendered((Node *) tle->expr, list_make1(query)))
+                !cf_jsonb_rendered((Node *) tle->expr, list_make1(query), false))
                 ereport(ERROR,
                         (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                          errmsg("coldfront: jsonb column \"%s\" of \"%s\" takes only a constant, a parameter or a jsonb column in a cold write",

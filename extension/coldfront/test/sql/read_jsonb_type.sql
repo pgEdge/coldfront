@@ -216,29 +216,22 @@ SELECT count(*) AS pg_duckdb_alone FROM public._jdocs a JOIN public._jdocs b ON 
 RESET duckdb.force_execution;
 SELECT count(*) AS postgresql FROM public._jdocs a JOIN public._jdocs b ON a.doc = b.doc;
 
--- (D) Values built in the query: two aggregates compared with each other, bare and
--- through the cast, and a built object compared with another.
-SELECT ((SELECT jsonb_agg(name ORDER BY id) FROM public.jdocs)
-        IS DISTINCT FROM (SELECT jsonb_agg(name ORDER BY id) FROM public.jdocs WHERE id = 1))::text AS v \gset
-SELECT :'v'::boolean = ((SELECT jsonb_agg(name ORDER BY id) FROM public._jdocs)
-        IS DISTINCT FROM (SELECT jsonb_agg(name ORDER BY id) FROM public._jdocs WHERE id = 1)) AS agg_distinct_from_agg;
-\unset v
-SELECT public.jdocs_same($q$SELECT (SELECT jsonb_agg(name ORDER BY id) FROM %1$s)::jsonb
-                                   = (SELECT jsonb_agg(name ORDER BY id) FROM %1$s WHERE id <= 99)::jsonb$q$) AS agg_eq_agg_through_cast,
-       public.jdocs_same($q$SELECT id FROM %1$s WHERE jsonb_build_object('n', name) = jsonb_build_object('n', 'b')
-                             ORDER BY id$q$) AS object_eq_object;
+-- (D) Values built in the query are refused in a comparison: two aggregates, bare
+-- and through the cast, and a built object.
+SELECT (SELECT jsonb_agg(name ORDER BY id) FROM public.jdocs)
+       IS DISTINCT FROM (SELECT jsonb_agg(name ORDER BY id) FROM public.jdocs WHERE id = 1);
+SELECT (SELECT jsonb_agg(name ORDER BY id) FROM public.jdocs)::jsonb
+       = (SELECT jsonb_agg(name ORDER BY id) FROM public.jdocs WHERE id <= 99)::jsonb;
+SELECT id FROM public.jdocs WHERE jsonb_build_object('n', name) = jsonb_build_object('n', 'b');
 
 -- (E) The text the read returns is the text PostgreSQL renders the jsonb as.
 SELECT string_agg(COALESCE(doc::text, 'NULL'), ' | ' ORDER BY id) AS v FROM public.jdocs \gset
 SELECT :'v' = (SELECT string_agg(COALESCE(doc::text, 'NULL'), ' | ' ORDER BY id) FROM public._jdocs) AS same_text;
 \unset v
 
--- (F) Comparisons with a value DuckDB computes, which it renders in its own
--- spacing: one extracted from a stored document, or built in the query.
-SELECT COALESCE(string_agg(id::text, ',' ORDER BY id), 'none') AS v FROM public.jdocs WHERE doc = jsonb_build_object('k', 2) \gset
-SELECT :'v' = (SELECT COALESCE(string_agg(id::text, ',' ORDER BY id), 'none') FROM public._jdocs
-                WHERE doc = jsonb_build_object('k', 2)) AS stored_eq_built;
-\unset v
+-- (F) Comparisons with a value extracted from a stored document, which DuckDB
+-- renders in its own spacing, also through a sub-select, a scalar sub-select and
+-- a CTE, which a stored document compares through too.
 SELECT public.jdocs_same($q$SELECT id FROM %1$s WHERE doc -> 'o' = '{"b": 1}' ORDER BY id$q$) AS extracted_object_eq_constant,
        public.jdocs_same($q$SELECT id FROM %1$s WHERE doc -> 'a' = '[1, 2]' ORDER BY id$q$) AS extracted_array_eq_constant,
        public.jdocs_same($q$SELECT id FROM %1$s WHERE doc -> 'o' <> '{"b": 1}' ORDER BY id$q$) AS extracted_ne_constant,
@@ -247,25 +240,24 @@ SELECT public.jdocs_same($q$SELECT id FROM %1$s WHERE doc -> 'o' = '{"b": 1}' OR
        public.jdocs_same($q$SELECT id FROM %1$s WHERE doc -> 'a' NOT IN ('[1, 2]', '[9]') ORDER BY id$q$) AS extracted_not_in_list,
        public.jdocs_same($q$SELECT id FROM %1$s WHERE doc -> 'o' IS NOT NULL AND NULLIF(doc -> 'o', '{"b": 1}') IS NULL
                              ORDER BY id$q$) AS extracted_nullif;
--- An object built from constant keys in another order than jsonb keeps them, with
--- a key given twice, and with a longer key first.
-SELECT public.jdocs_same($q$SELECT id FROM %1$s WHERE doc = jsonb_build_object('t', 'x', 'k', 1) ORDER BY id$q$) AS built_keys_reordered,
-       public.jdocs_same($q$SELECT id FROM %1$s WHERE doc = jsonb_build_object('k', 9, 't', 'x', 'k', 1) ORDER BY id$q$) AS built_duplicate_key,
-       public.jdocs_same($q$SELECT id FROM %1$s WHERE id <= 2 AND jsonb_build_object('aa', 1, 'b', 2) = '{"aa": 1, "b": 2}'
-                             ORDER BY id$q$) AS built_key_length_order;
--- Constant keys of another type than text are constants too.
-SELECT public.jdocs_same($q$SELECT id FROM %1$s WHERE id <= 2 AND jsonb_build_object('b'::varchar, 1, true, 2, 7, 3) = '{"7": 3, "b": 1, "true": 2}'
-                             ORDER BY id$q$) AS built_typed_keys;
--- A key that is a cast of a constant, or an expression of constants, is a
--- constant too.
-SELECT public.jdocs_same($q$SELECT id FROM %1$s WHERE doc = jsonb_build_object('t', 'x', 'k'::varchar::text, 1) ORDER BY id$q$) AS built_cast_key,
-       public.jdocs_same($q$SELECT id FROM %1$s WHERE doc = jsonb_build_object('t', 'x', 'k' || '', 1) ORDER BY id$q$) AS built_folded_key;
--- DuckDB holds the keys of some objects in the order written, where jsonb sorts
--- them, so such an object never matches an equal document. A comparison with one
--- is refused: text cast to jsonb, and jsonb_build_object with several pairs and a
--- key that is not a constant, in =, an IN list, IN (SELECT ...) and a simple CASE,
--- and as a result of COALESCE or CASE; and the same text built with concat, also
--- in the form of a built object.
+SELECT public.jdocs_same($q$SELECT id FROM %1$s WHERE doc #> '{o}' = '{"b": 1}' ORDER BY id$q$) AS path_eq_constant,
+       public.jdocs_same($q$SELECT s.id FROM (SELECT id, doc #> '{o}' AS o FROM %1$s) s WHERE s.o = '{"b": 1}' ORDER BY s.id$q$) AS extracted_through_subquery,
+       public.jdocs_same($q$SELECT id FROM %1$s WHERE doc -> 'o' = (SELECT doc -> 'o' FROM public._jdocs WHERE doc -> 'o' IS NOT NULL ORDER BY id LIMIT 1)
+                             ORDER BY id$q$) AS extracted_eq_scalar_subquery,
+       public.jdocs_same($q$SELECT id FROM %1$s WHERE doc = (SELECT doc FROM public._jdocs WHERE id = 1) ORDER BY id$q$) AS eq_scalar_subquery,
+       public.jdocs_same($q$WITH w AS (SELECT doc FROM public._jdocs WHERE id <= 2)
+                             SELECT id FROM %1$s WHERE doc IN (SELECT doc FROM w) ORDER BY id$q$) AS in_cte;
+-- DuckDB holds the keys of an object it casts or builds in the order written,
+-- where jsonb sorts them, so such an object never matches an equal document. A
+-- comparison takes a column, a constant, a parameter, or what -> or #> extracts
+-- from one, and any other value is refused: a built object, whatever its keys;
+-- text cast to jsonb, in =, an IN list, IN (SELECT ...) and a simple CASE, and as
+-- a result of COALESCE or CASE; the same text built with concat, also in the form
+-- of a built object; a cast under COALESCE or a path; a built object around a
+-- cast or under ->; and a cast behind a scalar sub-select or a CTE.
+SELECT id FROM public.jdocs WHERE doc = jsonb_build_object('k', 2);
+SELECT id FROM public.jdocs WHERE doc = jsonb_build_object('t', 'x', 'k', 1);
+SELECT id FROM public.jdocs WHERE jsonb_build_object(name, 1) = '{"b": 1}';
 SELECT id FROM public.jdocs WHERE doc = ('{"t": "x", "k": ' || id || '}')::jsonb;
 SELECT id FROM public.jdocs WHERE jsonb_build_object(name, 1, 'a', 2) = '{"a": 2, "b": 1}';
 SELECT id FROM public.jdocs WHERE doc = COALESCE(('{"t": "x", "k": ' || id || '}')::jsonb, '{}');
@@ -280,6 +272,13 @@ SELECT id FROM public.jdocs WHERE doc IN (SELECT ('{"t": "x", "k": ' || id || '}
 SELECT CASE ('{"t": "x", "k": ' || id || '}')::jsonb WHEN '{"k": 1, "t": "x"}' THEN 'match' ELSE 'no' END
   FROM public.jdocs WHERE id = 1;
 SELECT id FROM public.jdocs WHERE concat('{'::text, '"t": "x", "k": ' || id || '}')::jsonb = doc;
+SELECT id FROM public.jdocs WHERE doc = COALESCE(name::json, '{}'::json)::jsonb;
+SELECT id FROM public.jdocs WHERE doc = (name::json #> '{}')::jsonb;
+SELECT id FROM public.jdocs WHERE doc = jsonb_build_object('x', name::jsonb);
+SELECT id FROM public.jdocs WHERE doc = jsonb_build_object('a', name::jsonb) -> 'a';
+SELECT id FROM public.jdocs WHERE doc = (SELECT name::jsonb FROM public._jdocs WHERE id = 1);
+WITH w AS (SELECT name::jsonb AS j FROM public._jdocs)
+SELECT id FROM public.jdocs WHERE doc IN (SELECT j FROM w);
 -- A repeated key whose earlier value is not a constant is refused: PostgreSQL
 -- evaluates that value and keeps the last one, and DuckDB would keep both.
 SELECT jsonb_build_object('k', name::int, 'k', 1) FROM public.jdocs WHERE id = 1;
@@ -320,17 +319,6 @@ SELECT :'v' = :'h' AS prepared_7;
 SELECT name, generic_plans, custom_plans FROM pg_prepared_statements WHERE name = 'by_doc';
 DEALLOCATE by_doc;
 DEALLOCATE by_doc_heap;
--- An object of one pair has one key order, so its key takes a bound parameter.
-PREPARE by_key(jsonb, int) AS
-  SELECT COALESCE(string_agg(id::text, ',' ORDER BY id), 'none') AS v FROM public.jdocs WHERE jsonb_build_object($2, id) = $1;
-PREPARE by_key_heap(jsonb, int) AS
-  SELECT COALESCE(string_agg(id::text, ',' ORDER BY id), 'none') AS h FROM public._jdocs WHERE jsonb_build_object($2, id) = $1;
-EXECUTE by_key('{"5": 2}', 5) \gset
-EXECUTE by_key_heap('{"5": 2}', 5) \gset
-SELECT :'v' = :'h' AS built_parameter_key, :'h' AS heap_rows;
-\unset v
-DEALLOCATE by_key;
-DEALLOCATE by_key_heap;
 -- pg_duckdb (c04e6a2) alone cannot take a jsonb parameter, which is why coldfront
 -- folds one into the read (param_needs_value_walker) and plans each execution
 -- from its value. The statement fails for as long as that is needed.

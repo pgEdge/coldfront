@@ -197,18 +197,27 @@ differences:
 - Two numbers that differ only in scale, such as `1` and `1.0`, compare as
   unequal.
 - Two decimals that differ only beyond double precision compare as equal when
-  one side is a computed value, such as the result of `->`.
+  one side is an extracted value, such as the result of `->`.
 
 DuckDB does not sort the keys of an object, where `jsonb` does. ColdFront
-therefore refuses a comparison when one side is one of the following values:
+therefore compares only a value whose keys are in `jsonb` order. Each side of
+a comparison must be one of the following values:
+
+- a `jsonb` column of a table or of a tiered or decoupled view.
+- a constant or a parameter.
+- a value that the `->` or `#>` operator extracts from one of those values.
+- a `CASE` or `COALESCE` that picks one of those values.
+
+A join, a sub-select or a common table expression (CTE) can supply any of
+those values. ColdFront refuses the comparison of any other value with an
+error. The refused values include:
 
 - a `::jsonb` cast of text or of a `json` column.
-- a `jsonb_build_object` with several pairs and a key that is not a constant.
+- the result of `jsonb_build_object` or `jsonb_agg`.
+- the result of `NULLIF`, when another comparison takes that result.
 
-ColdFront checks only the compared value itself, including each result of a
-`CASE` or `COALESCE` expression. Do not compare such a value through a
-sub-select or a common table expression (CTE), or inside a built object;
-DuckDB finds no match for an object whose keys are not in `jsonb` order.
+To compare a column with a built value that does not depend on a row, pass
+that value as a constant or a parameter.
 
 ColdFront also refuses the following comparisons:
 

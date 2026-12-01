@@ -33,13 +33,15 @@ this project adheres to
   or `jsonb_typeof`, with an error that names it; DuckDB ran `||` as a
   concatenation of the two documents' text. A read that PostgreSQL runs itself
   refuses none of these.
-- A read that DuckDB runs refuses a comparison with a `::jsonb` cast of text,
-  or with a `jsonb_build_object` that has several pairs and a key that is not
-  a constant, because DuckDB keeps the keys of such an object in the order
-  written. The read also refuses a `DISTINCT`, `GROUP BY`, `PARTITION BY`,
-  `DISTINCT` aggregate or set operation whose `jsonb` key is not a stored
-  column or a constant, because DuckDB groups by text and writes a value that
-  it computes in another text than an equal stored document.
+- A read that DuckDB runs compares a `jsonb` value only when the value is a
+  column, a constant, a parameter, or a value that `->` or `#>` extracts from
+  one of those. The read refuses the comparison of any other `jsonb` value,
+  such as a `::jsonb` cast or the result of `jsonb_build_object`, because
+  DuckDB keeps the keys of such an object in the order written. The read also
+  refuses a `DISTINCT`, `GROUP BY`, `PARTITION BY`, `DISTINCT` aggregate or
+  set operation whose `jsonb` key is not a stored column or a constant,
+  because DuckDB groups by text and writes a value that it computes in
+  another text than an equal stored document.
 - On a read that DuckDB runs, `pg_typeof` names the type PostgreSQL resolved
   for its argument, as `text`, such as `character varying` where it named
   DuckDB's `varchar`.
@@ -69,8 +71,7 @@ this project adheres to
 
 - A `jsonb` column of a tiered or decoupled table reads as `jsonb`; it read as
   `json`. The `=` and `<>` operators, `IS DISTINCT FROM`, `DISTINCT`,
-  `GROUP BY` and `UNION` work on the column, on a `::jsonb` cast, and on the
-  results of `jsonb_agg` and `jsonb_build_object`, which failed with
+  `GROUP BY` and `UNION` work on the column, which failed with
   `operator does not exist: json = json`
   ([Supported Column Types](supported_types.md) lists the comparisons that
   differ from PostgreSQL's).

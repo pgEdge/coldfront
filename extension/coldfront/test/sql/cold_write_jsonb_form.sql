@@ -92,13 +92,26 @@ INSERT INTO public.dv SELECT id, doc FROM public.src WHERE doc = '{"a": 1}';
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data > '9';
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data || '{}' = '{}';
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND ARRAY[data] = ARRAY['{}'::jsonb];
--- A comparison with text cast to jsonb is refused too, also as a result of
--- COALESCE, and an object built from constant keys is compared with its keys in
--- jsonb's order.
+-- A compared value is a column, a constant, a parameter, or what -> or #> extracts
+-- from one, also through a scalar sub-select or a CTE. DuckDB keeps the keys of
+-- any other value in the order written, so its comparison is refused: text or
+-- json cast to jsonb, alone, under COALESCE or under a path; a built object,
+-- alone, around a cast or under ->; and a cast behind a scalar sub-select or a CTE.
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = note::jsonb;
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = COALESCE(note::jsonb, '{}');
-EXPLAIN (COSTS OFF, VERBOSE)
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = COALESCE(note::json, '{}'::json)::jsonb;
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = (note::json #> '{}')::jsonb;
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = jsonb_build_object('b', 1, 'a', 2);
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = jsonb_build_object('x', note::jsonb);
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = jsonb_build_object('a', note::jsonb) -> 'a';
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = (SELECT k::jsonb FROM public.src WHERE id = 1);
+WITH w AS (SELECT k::jsonb AS j FROM public.src)
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data IN (SELECT j FROM w);
+EXPLAIN (COSTS OFF, VERBOSE)
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data #> '{a,b}' = (SELECT doc -> 'k' FROM public.src WHERE id = 1);
+EXPLAIN (COSTS OFF, VERBOSE)
+WITH w AS (SELECT doc FROM public.src)
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data IN (SELECT doc FROM w);
 -- The DuckDB statement names pg_duckdb's functions as DuckDB knows them,
 -- whatever the session's search_path.
 SET search_path = pg_catalog;

@@ -196,21 +196,54 @@ ERROR:  coldfront: || on a jsonb value is not supported on a tiered or decoupled
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND ARRAY[data] = ARRAY['{}'::jsonb];
 ERROR:  coldfront: = on an array or a row that holds jsonb is not supported on a tiered or decoupled view
 HINT:  This statement runs in DuckDB, which compares the jsonb they hold by its text. Compare the jsonb values one by one.
--- A comparison with text cast to jsonb is refused too, also as a result of
--- COALESCE, and an object built from constant keys is compared with its keys in
--- jsonb's order.
+-- A compared value is a column, a constant, a parameter, or what -> or #> extracts
+-- from one, also through a scalar sub-select or a CTE. DuckDB keeps the keys of
+-- any other value in the order written, so its comparison is refused: text or
+-- json cast to jsonb, alone, under COALESCE or under a path; a built object,
+-- alone, around a cast or under ->; and a cast behind a scalar sub-select or a CTE.
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = note::jsonb;
-ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
-HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
+ERROR:  coldfront: a jsonb comparison on a tiered or decoupled view takes a column, a constant, a parameter, or what -> or #> extracts from one
+HINT:  This statement runs in DuckDB, which keeps an object's keys in the order written, where jsonb sorts them, so a value it casts, builds or aggregates would not match an equal document.
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = COALESCE(note::jsonb, '{}');
-ERROR:  coldfront: a comparison of text cast to jsonb, or of a jsonb_build_object with a key that is not a constant, is not supported on a tiered or decoupled view
-HINT:  This statement runs in DuckDB, which keeps the keys of such an object in the order written, where jsonb sorts them, so the object would not match an equal document.
-EXPLAIN (COSTS OFF, VERBOSE)
+ERROR:  coldfront: a jsonb comparison on a tiered or decoupled view takes a column, a constant, a parameter, or what -> or #> extracts from one
+HINT:  This statement runs in DuckDB, which keeps an object's keys in the order written, where jsonb sorts them, so a value it casts, builds or aggregates would not match an equal document.
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = COALESCE(note::json, '{}'::json)::jsonb;
+ERROR:  coldfront: a jsonb comparison on a tiered or decoupled view takes a column, a constant, a parameter, or what -> or #> extracts from one
+HINT:  This statement runs in DuckDB, which keeps an object's keys in the order written, where jsonb sorts them, so a value it casts, builds or aggregates would not match an equal document.
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = (note::json #> '{}')::jsonb;
+ERROR:  coldfront: a jsonb comparison on a tiered or decoupled view takes a column, a constant, a parameter, or what -> or #> extracts from one
+HINT:  This statement runs in DuckDB, which keeps an object's keys in the order written, where jsonb sorts them, so a value it casts, builds or aggregates would not match an equal document.
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = jsonb_build_object('b', 1, 'a', 2);
-                                                                                                                                                                                                                              QUERY PLAN                                                                                                                                                                                                                              
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ERROR:  coldfront: a jsonb comparison on a tiered or decoupled view takes a column, a constant, a parameter, or what -> or #> extracts from one
+HINT:  This statement runs in DuckDB, which keeps an object's keys in the order written, where jsonb sorts them, so a value it casts, builds or aggregates would not match an equal document.
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = jsonb_build_object('x', note::jsonb);
+ERROR:  coldfront: a jsonb comparison on a tiered or decoupled view takes a column, a constant, a parameter, or what -> or #> extracts from one
+HINT:  This statement runs in DuckDB, which keeps an object's keys in the order written, where jsonb sorts them, so a value it casts, builds or aggregates would not match an equal document.
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = jsonb_build_object('a', note::jsonb) -> 'a';
+ERROR:  coldfront: a jsonb comparison on a tiered or decoupled view takes a column, a constant, a parameter, or what -> or #> extracts from one
+HINT:  This statement runs in DuckDB, which keeps an object's keys in the order written, where jsonb sorts them, so a value it casts, builds or aggregates would not match an equal document.
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data = (SELECT k::jsonb FROM public.src WHERE id = 1);
+ERROR:  coldfront: a jsonb comparison on a tiered or decoupled view takes a column, a constant, a parameter, or what -> or #> extracts from one
+HINT:  This statement runs in DuckDB, which keeps an object's keys in the order written, where jsonb sorts them, so a value it casts, builds or aggregates would not match an equal document.
+WITH w AS (SELECT k::jsonb AS j FROM public.src)
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data IN (SELECT j FROM w);
+ERROR:  coldfront: a jsonb comparison on a tiered or decoupled view takes a column, a constant, a parameter, or what -> or #> extracts from one
+HINT:  This statement runs in DuckDB, which keeps an object's keys in the order written, where jsonb sorts them, so a value it casts, builds or aggregates would not match an equal document.
+EXPLAIN (COSTS OFF, VERBOSE)
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data #> '{a,b}' = (SELECT doc -> 'k' FROM public.src WHERE id = 1);
+                                                                                                                                                                                    QUERY PLAN                                                                                                                                                                                    
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Result
-   Output: _exec_iceberg_with_claim('ice.default.events'::text, 'DELETE FROM ice.default.events   WHERE ((ts < ''2019-01-01 00:00:00+00''::timestamptz) AND (("json"((data)::json))::text = ("json"(((concat(''{''::text, (to_json(''a''::text))::text, '':''::text, COALESCE((to_json(2))::text, ''null''::text), '',''::text, (to_json(''b''::text))::text, '':''::text, COALESCE((to_json(1))::text, ''null''::text), ''}''::text))::json)::json))::text))'::text)
+   Output: _exec_iceberg_with_claim('ice.default.events'::text, 'DELETE FROM ice.default.events events   WHERE ((ts < ''2019-01-01 00:00:00+00''::timestamptz) AND (("json"(((json_extract((data)::json, (''/a/b''::text)::varchar))::json)::json))::text = ("json"((( SELECT (src.doc -> ''k''::text)            FROM src           WHERE (src.id = 1)))::json))::text))'::text)
+(2 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE)
+WITH w AS (SELECT doc FROM public.src)
+DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data IN (SELECT doc FROM w);
+                                                                                                                                                                QUERY PLAN                                                                                                                                                                
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Result
+   Output: _exec_iceberg_with_claim('ice.default.events'::text, 'WITH w AS (          SELECT src.doc            FROM src         )  DELETE FROM ice.default.events events   WHERE ((ts < ''2019-01-01 00:00:00+00''::timestamptz) AND (("json"((data)::json))::text IN ( SELECT "json"((w.doc)::json) AS doc            FROM w)))'::text)
 (2 rows)
 
 -- The DuckDB statement names pg_duckdb's functions as DuckDB knows them,
