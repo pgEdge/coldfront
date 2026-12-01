@@ -1,7 +1,8 @@
 -- A jsonb column read through a registered view is jsonb to PostgreSQL, so SQL
 -- that compares jsonb values gives the answers through the view that it gives on
 -- a heap table: =, <>, IS DISTINCT FROM, DISTINCT, GROUP BY, UNION and a join, on
--- the column, on an explicit ::jsonb cast and on jsonb_agg / jsonb_build_object.
+-- the column and on an explicit ::jsonb cast of it. A comparison of a jsonb_agg or
+-- jsonb_build_object result is refused.
 -- Each answer is compared with PostgreSQL's own on a heap table holding the same
 -- rows.
 -- The view reads a Parquet file whose doc column is VARCHAR, which is how the cold
