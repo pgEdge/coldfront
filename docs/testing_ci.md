@@ -104,16 +104,16 @@ their test data in three ways:
 
 - Each cell writes under its own prefix and deletes that prefix at teardown.
 - In GitHub Actions, each cloud job deletes every prefix again when it ends.
-- An hourly workflow
-  ([.github/workflows/sweep.yml](https://github.com/pgEdge/ColdFront/blob/main/.github/workflows/sweep.yml))
-  removes `coldfront-ci/` prefixes older than six hours from the CI bucket,
-  `COLDFRONT_AWS_BUCKET`, and the CI filesystem, `COLDFRONT_AZURE_FILESYSTEM`
+- Each cloud job then sweeps up what earlier runs left: it removes
+  `coldfront-ci/` prefixes older than six hours from the CI bucket,
+  `COLDFRONT_AWS_BUCKET`, or the CI filesystem, `COLDFRONT_AZURE_FILESYSTEM`
   in `COLDFRONT_AZURE_ACCOUNT`, as the `cloud-aws` and `cloud-azure`
   environments set them, and fails if it finds anything to remove.
 
 When you run a vended cell locally, the job-end purge does not apply. The
 sweep cleans the CI bucket and the CI filesystem whatever started the run, so
-it also covers a local run that uses them. It does not cover any other bucket,
+the next cloud job in GitHub Actions also covers a local run that uses them,
+once the run's prefix is six hours old. It does not cover any other bucket,
 or any other filesystem in the same storage account. If a local run against
 other cloud resources does not finish its teardown, delete the cell's prefix
 under `coldfront-ci/` in the bucket or filesystem that the run used.
