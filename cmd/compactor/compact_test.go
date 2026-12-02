@@ -1,13 +1,21 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 )
 
@@ -68,13 +76,19 @@ func TestLoadTableErr_OtherErrorsPassThrough(t *testing.T) {
 	}
 }
 
-// deleteFile builds a position-delete manifest entry in the given partition.
-func deleteFile(t *testing.T, spec iceberg.PartitionSpec, path string, partition map[int]any) iceberg.DataFile {
+// deleteFile builds a position-delete manifest entry in the given partition,
+// with the given lower and upper file_path bounds under filePathBoundID (one
+// value is both).
+func deleteFile(t *testing.T, spec iceberg.PartitionSpec, path string, partition map[int]any, bounds ...string) iceberg.DataFile {
 	t.Helper()
 	b, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile,
 		partition, nil, nil, 1, 100)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(bounds) > 0 {
+		b.LowerBoundValues(map[int][]byte{filePathBoundID: []byte(bounds[0])}).
+			UpperBoundValues(map[int][]byte{filePathBoundID: []byte(bounds[len(bounds)-1])})
 	}
 	return b.Build()
 }
@@ -100,7 +114,7 @@ func dataFile(t *testing.T, spec iceberg.PartitionSpec, path string, partition m
 func TestPlanFiles_ScopesPositionDeletesToPartition(t *testing.T) {
 	byList := iceberg.NewPartitionSpec(iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1000,
 		Name: "list", Transform: iceberg.IdentityTransform{}})
-	ctx, tbl, _ := localTable(t, nil, catalog.WithPartitionSpec(&byList))
+	ctx, tbl, cat := localTable(t, nil, catalog.WithPartitionSpec(&byList))
 	spec := tbl.Spec()
 	key := spec.Field(0).FieldID
 
@@ -109,7 +123,7 @@ func TestPlanFiles_ScopesPositionDeletesToPartition(t *testing.T) {
 	for _, list := range []int32{1, 2} {
 		dir := fmt.Sprintf("%s/data/list=%d/", tbl.Location(), list)
 		rd.AddRows(dataFile(t, spec, dir+"data.parquet", map[int]any{key: list}))
-		rd.AddDeletes(deleteFile(t, spec, dir+"deletes.parquet", map[int]any{key: list}))
+		rd.AddDeletes(deleteFile(t, spec, dir+"deletes.parquet", map[int]any{key: list}, dir+"data.parquet"))
 	}
 	if err := rd.Commit(ctx); err != nil {
 		t.Fatalf("stage row delta: %v", err)
@@ -132,26 +146,268 @@ func TestPlanFiles_ScopesPositionDeletesToPartition(t *testing.T) {
 			t.Errorf("%s has %d delete files, want %s alone", task.File.FilePath(), len(task.DeleteFiles), want)
 		}
 	}
+
+	// A compaction rewrites the two files, each named by its partition's delete
+	// file, in a group per partition.
+	_, plan, err := planCompaction(ctx, cat, "ns", "t", 128<<20)
+	if err != nil || len(plan.groups) != 2 {
+		t.Errorf("plan %v (%v), want one group per partition", plan, err)
+	}
 }
 
 // duckdb-iceberg writes no referenced_data_file for a delete file, so iceberg-go
 // attaches the delete file of the large file below to the five small files of
 // its partition as well. Rewriting the small files must keep it, or the large
-// file's deleted rows come back; rewriting every file may drop it.
+// file's deleted rows come back; rewriting every file may drop it. A second
+// delete file, of the small file s1, goes with s1.
 func TestKeptDeletes_KeepsADeleteFileThatAppliesToAFileLeftOut(t *testing.T) {
 	spec := *iceberg.UnpartitionedSpec
-	del := deleteFile(t, spec, "s3://b/t/data/deletes.parquet", nil)
+	file := func(name string) string { return "s3://b/t/data/" + name + ".parquet" }
+	del := deleteFile(t, spec, "s3://b/t/data/deletes.parquet", nil, file("large"))
+	ofSmall := deleteFile(t, spec, "s3://b/t/data/deletes-s1.parquet", nil, file("s1"))
+	live := map[string]bool{}
 	task := func(name string) table.FileScanTask {
-		return table.FileScanTask{File: dataFile(t, spec, "s3://b/t/data/"+name+".parquet", nil),
-			DeleteFiles: []iceberg.DataFile{del}}
+		live[file(name)] = true
+		return table.FileScanTask{File: dataFile(t, spec, file(name), nil),
+			DeleteFiles: []iceberg.DataFile{del, ofSmall}}
 	}
 	small := []table.FileScanTask{task("s1"), task("s2"), task("s3"), task("s4"), task("s5")}
 	all := append([]table.FileScanTask{task("large")}, small...)
 
-	if kept := keptDeletes(all, []table.CompactionTaskGroup{{Tasks: small}}); !kept[del.FilePath()] {
+	kept := keptDeletes(live, all, []table.CompactionTaskGroup{{Tasks: small}})
+	if !kept[del.FilePath()] {
 		t.Error("the delete file of the large file left out of the rewrite was not kept")
 	}
-	if kept := keptDeletes(all, []table.CompactionTaskGroup{{Tasks: all}}); len(kept) != 0 {
+	if kept[ofSmall.FilePath()] {
+		t.Error("the delete file of the rewritten file s1 was kept")
+	}
+	if kept := keptDeletes(live, all, []table.CompactionTaskGroup{{Tasks: all}}); len(kept) != 0 {
 		t.Errorf("kept %v with every data file rewritten, want none", kept)
+	}
+}
+
+// A delete file whose equal file_path bounds are a data file's path names that
+// file alone. One with other bounds, or none, names every data file.
+func TestNames(t *testing.T) {
+	spec := *iceberg.UnpartitionedSpec
+	a, b, c := "s3://b/t/data/a.parquet", "s3://b/t/data/b.parquet", "s3://b/t/data/c.parquet"
+	live := map[string]bool{a: true, b: true, c: true}
+	for _, tc := range []struct {
+		bounds []string
+		want   bool
+	}{
+		{[]string{a}, true},
+		{[]string{b}, false},
+		{[]string{b, c}, true},
+		{[]string{"s3://b/t/da"}, true},
+		{[]string{"s3://b/t/data/gone.parquet"}, true},
+		{nil, true},
+	} {
+		d := deleteFile(t, spec, "s3://b/t/data/deletes.parquet", nil, tc.bounds...)
+		if got := names(d, a, live); got != tc.want {
+			t.Errorf("bounds %q: names = %v, want %v", tc.bounds, got, tc.want)
+		}
+	}
+}
+
+// addedFile returns the path of the table's one data file that is not among
+// known.
+func addedFile(t *testing.T, ctx context.Context, tbl *table.Table, known ...string) string {
+	t.Helper()
+	for _, task := range planFiles(t, ctx, tbl) {
+		if !slices.Contains(known, task.File.FilePath()) {
+			return task.File.FilePath()
+		}
+	}
+	t.Fatal("no data file besides the known ones")
+	return ""
+}
+
+// planFiles returns the scan tasks of the table's current snapshot.
+func planFiles(t *testing.T, ctx context.Context, tbl *table.Table) []table.FileScanTask {
+	t.Helper()
+	tasks, err := tbl.Scan().PlanFiles(ctx)
+	if err != nil {
+		t.Fatalf("plan files: %v", err)
+	}
+	return tasks
+}
+
+// commitDeleteFile commits a position-delete file for row pos of a data file the
+// way duckdb-iceberg 5edc45f0 does: with no referenced_data_file and the data
+// file's path as its file_path bounds under filePathBoundID, so PlanFiles
+// attaches it to every data file of its partition.
+func commitDeleteFile(t *testing.T, ctx context.Context, tbl *table.Table, dataFilePath string, pos int64) *table.Table {
+	t.Helper()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("commit delete file: %v", err)
+		}
+	}
+	sc, err := table.SchemaToArrowSchema(iceberg.PositionalDeleteSchema, nil, true, false)
+	check(err)
+	bld := array.NewRecordBuilder(memory.DefaultAllocator, sc)
+	defer bld.Release()
+	bld.Field(0).(*array.StringBuilder).Append(dataFilePath)
+	bld.Field(1).(*array.Int64Builder).Append(pos)
+	rec := bld.NewRecordBatch()
+	defer rec.Release()
+	at := array.NewTableFromRecords(sc, []arrow.RecordBatch{rec})
+	defer at.Release()
+	var buf bytes.Buffer
+	check(pqarrow.WriteTable(at, &buf, 1, nil, pqarrow.DefaultWriterProps()))
+
+	fs, err := tbl.FS(ctx)
+	check(err)
+	path := fmt.Sprintf("%s/data/deletes-%d.parquet", tbl.Location(), len(tbl.Metadata().Snapshots()))
+	check(fs.(iceio.WriteFileIO).WriteFile(path, buf.Bytes()))
+	b, err := iceberg.NewDataFileBuilder(tbl.Spec(), iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile,
+		nil, nil, nil, 1, int64(buf.Len()))
+	check(err)
+	b.LowerBoundValues(map[int][]byte{filePathBoundID: []byte(dataFilePath)}).
+		UpperBoundValues(map[int][]byte{filePathBoundID: []byte(dataFilePath)})
+	txn := tbl.NewTransaction()
+	rd := txn.NewRowDelta(nil)
+	rd.AddDeletes(b.Build())
+	check(rd.Commit(ctx))
+	out, err := txn.Commit(ctx)
+	check(err)
+	return out
+}
+
+// compact plans and commits the compaction of the test table for the given
+// target file size, and checks that it leaves no delete file attached. It
+// returns the plan and the compacted table's list column in ascending order.
+func compact(t *testing.T, ctx context.Context, cat catalog.Catalog, target int64) (*planResult, []int32) {
+	t.Helper()
+	tbl, plan, err := planCompaction(ctx, cat, "ns", "t", target)
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if _, err := rewrite(ctx, tbl, plan, target); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	if tbl, err = cat.LoadTable(ctx, catalog.ToIdentifier("ns", "t")); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	for _, task := range planFiles(t, ctx, tbl) {
+		if len(task.DeleteFiles) != 0 {
+			t.Errorf("%s still has a delete file attached", task.File.FilePath())
+		}
+	}
+	rows := readColumn(t, ctx, tbl)
+	slices.Sort(rows)
+	return plan, rows
+}
+
+// Three data files of two row groups each, which PlanFiles returns as two tasks
+// per file, with a delete file for a row of the first and another for a row of
+// the second, each attached to all three files. The rewrite replaces the two
+// named files once, in one group, with the deletes applied, leaves the third
+// file alone and drops the delete files.
+func TestCompaction_RewritesTheFilesDeleteFilesName(t *testing.T) {
+	ctx, tbl, cat := localTable(t, iceberg.Properties{
+		table.ParquetRowGroupLimitKey: "2", table.ReadSplitTargetSizeKey: "1"})
+	tbl = appendRun(t, ctx, tbl, []int64{1, 2, 3, 4}, []int32{10, 20, 30, 40})
+	first := addedFile(t, ctx, tbl)
+	tbl = appendRun(t, ctx, tbl, []int64{5, 6, 7, 8}, []int32{50, 60, 70, 80})
+	second := addedFile(t, ctx, tbl, first)
+	tbl = appendRun(t, ctx, tbl, []int64{9, 10, 11, 12}, []int32{90, 100, 110, 120})
+	tbl = commitDeleteFile(t, ctx, tbl, first, 1)
+	tbl = commitDeleteFile(t, ctx, tbl, second, 0)
+	tasks := planFiles(t, ctx, tbl)
+	if len(tasks) != 6 || slices.ContainsFunc(tasks, func(task table.FileScanTask) bool { return len(task.DeleteFiles) != 2 }) {
+		t.Fatalf("setup: %d scan tasks, want six with both delete files attached to each", len(tasks))
+	}
+
+	plan, rows := compact(t, ctx, cat, 128<<20)
+
+	if len(plan.groups) != 1 || len(plan.groups[0].Tasks) != 2 ||
+		slices.ContainsFunc(plan.groups[0].Tasks, func(task table.FileScanTask) bool {
+			return task.File.FilePath() != first && task.File.FilePath() != second
+		}) {
+		t.Errorf("groups = %v, want the first two files in one group", plan.groups)
+	}
+	if want := []int32{10, 30, 40, 60, 70, 80, 90, 100, 110, 120}; !slices.Equal(rows, want) {
+		t.Errorf("rows after the rewrite = %v, want %v", rows, want)
+	}
+}
+
+// One file at the target size and five small ones, with a delete file for the
+// first row of the large file and another for the row of one small file. The
+// size planner bin-packs the small files and leaves the large one out, so it is
+// rewritten in a group of its own. Each file is in one group, and each delete
+// file, which both groups list, is dropped once.
+func TestCompaction_DropsADeleteFileTwoGroupsListOnce(t *testing.T) {
+	ctx, tbl, cat := localTable(t, nil)
+	const large = 5000
+	ids, lists := make([]int64, large), make([]int32, large)
+	for i := range ids {
+		ids[i], lists[i] = int64(i), int32(i)
+	}
+	tbl = appendRun(t, ctx, tbl, ids, lists)
+	big := planFiles(t, ctx, tbl)[0].File
+	tbl = appendRun(t, ctx, tbl, []int64{large}, []int32{large})
+	small := addedFile(t, ctx, tbl, big.FilePath())
+	for i := int32(large + 1); i < large+5; i++ {
+		tbl = appendRun(t, ctx, tbl, []int64{int64(i)}, []int32{i})
+	}
+	tbl = commitDeleteFile(t, ctx, tbl, big.FilePath(), 0)
+	commitDeleteFile(t, ctx, tbl, small, 0)
+
+	plan, rows := compact(t, ctx, cat, big.FileSizeBytes())
+
+	if len(plan.groups) != 2 {
+		t.Errorf("%d groups, want the five small files in one and the large file in another", len(plan.groups))
+	}
+	var want []int32
+	for i := int32(1); i < large+5; i++ {
+		if i != large {
+			want = append(want, i)
+		}
+	}
+	if !slices.Equal(rows, want) {
+		t.Errorf("%d rows after the rewrite, want %d: 1 to %d without %d", len(rows), len(want), large+4, large)
+	}
+}
+
+// A sorted table's groups are merged in memory, so the size planner alone picks
+// its files: a file that a delete file names stays, and so does the delete file.
+func TestCompaction_SortedTableLeavesANamedFileToTheSizePlanner(t *testing.T) {
+	ctx, tbl, cat := localTable(t, iceberg.Properties{sortKeyProp: "list"})
+	tbl = appendRun(t, ctx, tbl, []int64{1, 2}, []int32{10, 20})
+	commitDeleteFile(t, ctx, tbl, planFiles(t, ctx, tbl)[0].File.FilePath(), 0)
+
+	_, plan, err := planCompaction(ctx, cat, "ns", "t", 128<<20)
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if len(plan.groups) != 0 || len(plan.keep) != 1 {
+		t.Errorf("%d groups, %d delete files kept, want no group and the delete file kept", len(plan.groups), len(plan.keep))
+	}
+}
+
+// A NULL partition value and the string "<nil>" are two partitions.
+func TestPartitionKey(t *testing.T) {
+	byLabel := iceberg.NewPartitionSpec(iceberg.PartitionField{SourceIDs: []int{3}, FieldID: 1000,
+		Name: "label", Transform: iceberg.IdentityTransform{}})
+	key := func(label any) string {
+		return partitionKey(dataFile(t, byLabel, "s3://b/t/data/a.parquet", map[int]any{1000: label}))
+	}
+	if key(nil) == key("<nil>") {
+		t.Errorf("a NULL partition and the string \"<nil>\" share the key %q", key(nil))
+	}
+}
+
+// A group larger than the target file size is read by one worker, and a group
+// within the target by iceberg-go's default number.
+func TestReadWorkers(t *testing.T) {
+	const target = 128 << 20
+	if got := readWorkers(table.CompactionTaskGroup{TotalSizeBytes: target + 1}, target); got != 1 {
+		t.Errorf("a group over the target is read by %d workers, want 1", got)
+	}
+	if got := readWorkers(table.CompactionTaskGroup{TotalSizeBytes: target}, target); got != 0 {
+		t.Errorf("a group within the target is read by %d workers, want 0, iceberg-go's default", got)
 	}
 }

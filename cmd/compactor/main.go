@@ -29,8 +29,8 @@ import (
 	_ "github.com/apache/iceberg-go/io/gocloud"
 )
 
-// runOpts is the parsed CLI: compaction always runs (a no-op when nothing is below
-// target); --expire-snapshots and --orphans add opt-in reclaim steps.
+// runOpts is the parsed CLI: compaction always runs (a no-op when there is nothing
+// to rewrite); --expire-snapshots and --orphans add opt-in reclaim steps.
 type runOpts struct {
 	targetSize int64
 	dryRun     bool
@@ -102,7 +102,7 @@ func checkFlags(targetMB int64, orphanAge time.Duration) error {
 }
 
 // run executes the requested maintenance for one table: compaction (always; a no-op
-// when nothing is below target), then optional snapshot expiry and orphan-file deletion.
+// when there is nothing to rewrite), then optional snapshot expiry and orphan-file deletion.
 // Each mutating step runs under the bakery claim; a pure --dry-run mutates nothing and
 // takes no claim.
 func run(dsn, tableName string, o runOpts) error {
@@ -182,7 +182,7 @@ func newClaimer(ctx context.Context, dsn, icebergRef string) (claim func(func() 
 	}
 }
 
-// doCompaction plans + (unless dry-run) rewrites below-target files under one claim.
+// doCompaction plans + (unless dry-run) rewrites the planned files under one claim.
 // Detection self-gates: an empty plan is a clean no-op.
 func doCompaction(ctx context.Context, cat *rest.Catalog, ns, tableName string, o runOpts) error {
 	tbl, plan, err := planCompaction(ctx, cat, ns, tableName, o.targetSize)
@@ -199,12 +199,18 @@ func doCompaction(ctx context.Context, cat *rest.Catalog, ns, tableName string, 
 		return nil
 	}
 	if len(plan.groups) == 0 {
-		fmt.Fprintf(os.Stderr, "compactor: %s.%s — nothing to compact (%d files scanned, none below target)\n",
+		fmt.Fprintf(os.Stderr, "compactor: %s.%s — nothing to compact (%d files scanned)\n",
 			ns, tableName, plan.plan.TotalInputFiles)
 		return nil
 	}
-	fmt.Fprintf(os.Stderr, "compactor: %s.%s — %d group(s), %d small files -> ~%d (%d MiB in)\n",
-		ns, tableName, len(plan.groups), plan.plan.TotalInputFiles, plan.plan.EstOutputFiles, plan.plan.TotalInputBytes>>20)
+	var files int
+	var in int64
+	for _, g := range plan.groups {
+		files += len(g.Tasks)
+		in += g.TotalSizeBytes
+	}
+	fmt.Fprintf(os.Stderr, "compactor: %s.%s — %d group(s), %d of %d files to rewrite (%d MiB in)\n",
+		ns, tableName, len(plan.groups), files, plan.plan.TotalInputFiles, in>>20)
 	if o.dryRun {
 		return nil
 	}
@@ -212,8 +218,9 @@ func doCompaction(ctx context.Context, cat *rest.Catalog, ns, tableName string, 
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "compactor: %s.%s — compacted: %d files -> %d (%d MiB -> %d MiB)\n",
-		ns, tableName, res.RemovedDataFiles, res.AddedDataFiles, res.BytesBefore>>20, res.BytesAfter>>20)
+	fmt.Fprintf(os.Stderr, "compactor: %s.%s — compacted: %d files -> %d (%d MiB -> %d MiB), %d delete file(s) dropped\n",
+		ns, tableName, res.RemovedDataFiles, res.AddedDataFiles, res.BytesBefore>>20, res.BytesAfter>>20,
+		res.RemovedPositionDeleteFiles)
 	return nil
 }
 
