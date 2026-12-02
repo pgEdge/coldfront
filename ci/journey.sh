@@ -3257,13 +3257,6 @@ story_ext_directory_guc() {
     pgdata="$(q "$HOST" "SHOW data_directory;" | tail -1)"
     docker exec "$HOST" bash -c "rm -rf '$pgdata/cfpkg' '$pgdata/cfpkg-empty'; cp -a '$pgdata/pg_duckdb/extensions' '$pgdata/cfpkg'; mkdir -p '$pgdata/cfpkg-empty'"
 
-    _cf_wait_pg() {
-        local i=0
-        until docker exec -e PGUSER="$CF_DBUSER" -e PGDATABASE="$CF_DBNAME" "$HOST" "$CF_PSQL" -tAc 'SELECT 1' >/dev/null 2>&1; do
-            i=$((i + 1)); [ "$i" -gt 60 ] && { fail "postgres did not come back after restart"; return 1; }; sleep 1
-        done
-    }
-
     # Disable autoinstall: with it on, an empty dir is masked by DuckDB
     # downloading the (unpatched) upstream extension. A package must ship our
     # patched files and not silently fetch upstream, so the test mirrors that.
@@ -3271,7 +3264,7 @@ story_ext_directory_guc() {
     # Negative control: empty package dir -> LOAD iceberg must FAIL, proving the
     # GUC actually redirects (the default dir is not used as a fallback).
     q "$HOST" "ALTER SYSTEM SET duckdb.extension_directory = '$pgdata/cfpkg-empty';"
-    docker restart "$HOST" >/dev/null; _cf_wait_pg || return
+    docker restart "$HOST" >/dev/null; pg_wait "$HOST" || return
     case "$(q_may "$HOST" "SELECT duckdb.raw_query('LOAD iceberg');")" in
         *Success*) fail "empty extension_directory: LOAD iceberg unexpectedly succeeded" ;;
         *)         pass "empty extension_directory: LOAD iceberg fails (GUC redirects; no autoinstall)" ;;
@@ -3279,7 +3272,7 @@ story_ext_directory_guc() {
 
     # Positive: populated package dir -> LOAD iceberg must succeed.
     q "$HOST" "ALTER SYSTEM SET duckdb.extension_directory = '$pgdata/cfpkg';"
-    docker restart "$HOST" >/dev/null; _cf_wait_pg || return
+    docker restart "$HOST" >/dev/null; pg_wait "$HOST" || return
     local out; out="$(q_may "$HOST" "SELECT duckdb.raw_query('LOAD iceberg');")"
     case "$out" in
         *Success*) pass "populated extension_directory: LOAD iceberg succeeds" ;;
@@ -3289,7 +3282,7 @@ story_ext_directory_guc() {
     # Restore image defaults so later stories load from $PGDATA as usual.
     q "$HOST" "ALTER SYSTEM RESET duckdb.extension_directory;"
     q "$HOST" "ALTER SYSTEM RESET duckdb.autoinstall_known_extensions;"
-    docker restart "$HOST" >/dev/null; _cf_wait_pg || return
+    docker restart "$HOST" >/dev/null; pg_wait "$HOST" || return
 }
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -4869,12 +4862,15 @@ story_standby_reads() {
 
     # The DuckDB secret file lives outside PGDATA, and WAL replay fires no
     # trigger. The vanilla topology base-backs this standby before story 1 sets
-    # the secret, so its first boot found no row; a restart runs the
+    # the secret, so its first boot may find no row; a restart runs the
     # entrypoint's boot step again, which writes the file from the replicated
     # storage_secret row on the read-only standby. The mesh topology sets the
-    # secret first, so there the first boot already wrote it.
+    # secret first, so there the first boot already wrote it. When the first
+    # boot wrote it, boot_secret_wait returns before the restarted server
+    # accepts connections, so pg_wait waits for that first.
     if ! vended_creds; then
         docker restart "$STANDBY" >/dev/null
+        pg_wait "$STANDBY" || return
         if boot_secret_wait "$STANDBY"; then pass "standby boot step wrote the DuckDB storage secret"
         else fail "standby boot step did not write the DuckDB storage secret"; fi
     fi
@@ -6632,10 +6628,7 @@ story_pg_restart() {
     local before; before=$(q "$HOST" "SELECT count(*) FROM events WHERE ts >= date_trunc('month',now()) - interval '3 months' AND ts < date_trunc('month',now()) - interval '1 month';")
     assert_gt "TC-063: cold rows present before restart" "0" "$before"
     docker restart "$HOST" >/dev/null
-    local i=0
-    until docker exec -e PGUSER="$CF_DBUSER" -e PGDATABASE="$CF_DBNAME" "$HOST" "$CF_PSQL" -tAc 'SELECT 1' >/dev/null 2>&1; do
-        i=$((i + 1)); [ "$i" -gt 60 ] && { fail "TC-063: postgres did not come back after restart"; return; }; sleep 1
-    done
+    pg_wait "$HOST" || return
     assert_eq "TC-063: both extensions present after restart" "2" \
         "$(q "$HOST" "SELECT count(*) FROM pg_extension WHERE extname IN ('pg_duckdb','coldfront');")"
     assert_eq "TC-063: storage secret row persists after restart" "1" \
@@ -6656,7 +6649,7 @@ story_pg_recreate() {
     step "TC-277: container recreated on its data volume; the boot step writes the DuckDB secret; cold reads work"
     if [ "$MESH" = 1 ]; then note "TC-277: skipping in mesh mode (the mesh compose keeps no data volume)"; return; fi
     [ -n "${COMPOSE:-}" ] || { fail "TC-277: the topology did not export COMPOSE"; return; }
-    local vn cold before i=0
+    local vn cold before
     [ "$MODE" = tiered ] && vn="public.events" || vn="public.iceonly"
     cold="SELECT count(*) FROM $vn WHERE ts < date_trunc('month',now()) - interval '1 month';"
     before=$(q "$HOST" "$cold")
@@ -6666,9 +6659,7 @@ story_pg_recreate() {
         "$(docker exec "$HOST" sh -c 'echo "$HOME/.duckdb/stored_secrets"')" \
         "$(q "$HOST" "SELECT r['d'] FROM duckdb.query('SELECT current_setting(''secret_directory'') AS d') AS t(r);")"
     $COMPOSE up -d --force-recreate --no-deps db >/dev/null 2>&1
-    until q "$HOST" "SELECT 1" >/dev/null 2>&1; do
-        i=$((i + 1)); [ "$i" -gt 60 ] && { fail "TC-277: postgres did not come back after the recreation"; return; }; sleep 1
-    done
+    pg_wait "$HOST" || return
     if ! vended_creds; then
         if boot_secret_wait "$HOST"; then pass "TC-277: boot step wrote the DuckDB storage secret"
         else fail "TC-277: boot step did not write the DuckDB storage secret"; fi
