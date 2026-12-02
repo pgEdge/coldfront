@@ -144,7 +144,7 @@ func planCompaction(ctx context.Context, cat catalog.Catalog, ns, name string, t
 			if !named || planned[t.File.FilePath()] {
 				continue
 			}
-			key := fmt.Sprint(t.File.SpecID(), t.File.Partition())
+			key := partitionKey(t.File)
 			i, ok := byPartition[key]
 			if !ok {
 				i = len(groups)
@@ -190,6 +190,25 @@ const filePathBoundID = 2147483646
 func names(d iceberg.DataFile, path string, live map[string]bool) bool {
 	lower, upper := d.LowerBoundValues()[filePathBoundID], d.UpperBoundValues()[filePathBoundID]
 	return !bytes.Equal(lower, upper) || !live[string(lower)] || string(lower) == path
+}
+
+// partitionKey identifies a data file's partition: its spec and its partition
+// values, printed so that a NULL and each string differ.
+func partitionKey(f iceberg.DataFile) string {
+	return fmt.Sprintf("%d %#v", f.SpecID(), f.Partition())
+}
+
+// readWorkers returns the number of scan workers that read a group: one for a
+// group larger than the target file size, and zero, iceberg-go's default of one
+// per CPU, for any other. Each worker can hold the decoded batches of a whole
+// file while an earlier file is returned. The size planner packs a group up to
+// the target, which bounds that, and a group of files rewritten for their
+// deletes has no such bound.
+func readWorkers(g table.CompactionTaskGroup, targetSize int64) int {
+	if g.TotalSizeBytes > targetSize {
+		return 1
+	}
+	return 0
 }
 
 // rewrittenFiles returns the paths of the data files the groups rewrite.
@@ -262,7 +281,8 @@ func rewrite(ctx context.Context, tbl *table.Table, p *planResult, targetSize in
 		if p.sorted {
 			gr, err = mergeGroup(ctx, tbl, g, p.sortKey, targetSize)
 		} else {
-			gr, err = table.ExecuteCompactionGroup(ctx, tbl, g, table.WithCompactionTargetFileSize(targetSize))
+			gr, err = table.ExecuteCompactionGroup(ctx, tbl, g, table.WithCompactionTargetFileSize(targetSize),
+				table.WithCompactionScanConcurrency(readWorkers(g, targetSize)))
 		}
 		if err != nil {
 			return nil, fmt.Errorf("rewrite data files: %w", err)

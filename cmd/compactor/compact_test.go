@@ -387,3 +387,27 @@ func TestCompaction_SortedTableLeavesANamedFileToTheSizePlanner(t *testing.T) {
 		t.Errorf("%d groups, %d delete files kept, want no group and the delete file kept", len(plan.groups), len(plan.keep))
 	}
 }
+
+// A NULL partition value and the string "<nil>" are two partitions.
+func TestPartitionKey(t *testing.T) {
+	byLabel := iceberg.NewPartitionSpec(iceberg.PartitionField{SourceIDs: []int{3}, FieldID: 1000,
+		Name: "label", Transform: iceberg.IdentityTransform{}})
+	key := func(label any) string {
+		return partitionKey(dataFile(t, byLabel, "s3://b/t/data/a.parquet", map[int]any{1000: label}))
+	}
+	if key(nil) == key("<nil>") {
+		t.Errorf("a NULL partition and the string \"<nil>\" share the key %q", key(nil))
+	}
+}
+
+// A group larger than the target file size is read by one worker, and a group
+// within the target by iceberg-go's default number.
+func TestReadWorkers(t *testing.T) {
+	const target = 128 << 20
+	if got := readWorkers(table.CompactionTaskGroup{TotalSizeBytes: target + 1}, target); got != 1 {
+		t.Errorf("a group over the target is read by %d workers, want 1", got)
+	}
+	if got := readWorkers(table.CompactionTaskGroup{TotalSizeBytes: target}, target); got != 0 {
+		t.Errorf("a group within the target is read by %d workers, want 0, iceberg-go's default", got)
+	}
+}
