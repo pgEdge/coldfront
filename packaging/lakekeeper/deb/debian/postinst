@@ -3,11 +3,11 @@ set -e
 
 # Create the lakekeeper group and system user.
 if ! getent group lakekeeper >/dev/null; then
-    addgroup --system lakekeeper
+    addgroup --system --quiet lakekeeper
 fi
 
 if ! getent passwd lakekeeper >/dev/null; then
-    adduser --system --ingroup lakekeeper --home /var/lib/lakekeeper \
+    adduser --system --quiet --ingroup lakekeeper --home /var/lib/lakekeeper \
         --no-create-home --shell /usr/sbin/nologin \
         --disabled-password --gecos "Lakekeeper Iceberg REST Catalog" lakekeeper
 fi
