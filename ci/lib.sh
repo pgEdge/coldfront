@@ -101,6 +101,17 @@ standby_up() {
     return 1
 }
 
+# pg_wait <container>: after a restart or recreation of <container>, run
+# pg_isready once a second, for up to 60 s of wall clock, until postgres accepts
+# connections. Records a FAIL and returns 1 when it never does.
+pg_wait() {
+    local end=$((SECONDS + 60))
+    until docker exec "$1" pg_isready -q -U "$CF_DBUSER" -d "$CF_DBNAME" 2>/dev/null; do
+        [ "$SECONDS" -lt "$end" ] || { fail "postgres in $1 did not accept connections within 60 s"; return 1; }
+        sleep 1
+    done
+}
+
 # boot_secret_wait <container>: wait up to 30 s for the entrypoint's boot step
 # to log that it wrote the DuckDB storage secret on <container>. The log spans
 # restarts, and a line from an earlier boot still means the file is there,
