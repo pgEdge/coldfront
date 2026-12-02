@@ -7,6 +7,11 @@ lives entirely in Iceberg.
 
 ## Creating a Table
 
+A vector column requires the pgvector package on the PostgreSQL server. A
+tiered table requires the pgvector extension first, because PostgreSQL must
+resolve the `vector` type to create the table. Run `CREATE EXTENSION vector;`
+in the database before the `CREATE TABLE` statement.
+
 Create a tiered table through the archiver's normal configuration:
 
 ```sql
@@ -29,8 +34,8 @@ SELECT coldfront.create_iceberg_table('public', 'chunks', '[
 ]'::jsonb);
 ```
 
-ColdFront installs pgvector the first time a table declares a vector column.
-You do not need pgvector in a database that has none.
+When a decoupled table declares a vector column, ColdFront creates the pgvector
+extension if the database lacks the extension.
 
 A table that already exists in the catalog can be adopted instead, through
 `coldfront.adopt_iceberg_table()` (see
