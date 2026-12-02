@@ -35,7 +35,9 @@ SELECT coldfront.create_iceberg_table('public', 'chunks', '[
 ```
 
 When a decoupled table declares a vector column, ColdFront creates the pgvector
-extension if the database lacks the extension.
+extension if the database lacks the extension. For a tiered table, run
+`CREATE EXTENSION vector` first: PostgreSQL must resolve `vector` while it
+parses `CREATE TABLE`.
 
 A table that already exists in the catalog can be adopted instead, through
 `coldfront.adopt_iceberg_table()` (see
