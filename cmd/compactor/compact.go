@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -88,9 +89,17 @@ func loadTableErr(ns, name string, err error) error {
 }
 
 // planCompaction loads the table, scans its current snapshot, and bin-packs the
-// below-target data files into rewrite groups. This is the detection step: an
-// empty plan.groups means every file already meets the target — a clean no-op.
-func planCompaction(ctx context.Context, cat *rest.Catalog, ns, name string, targetSize int64) (*table.Table, *planResult, error) {
+// below-target data files into rewrite groups. On a table with no sort key, the
+// data files that a position-delete file names (see names) and the planner
+// leaves out are rewritten as well, whatever their size, in one more group per
+// partition: the rewrite applies the deletes, so a delete file is dropped once
+// nothing it names is left and scans stop reading it. A sorted table's groups
+// are merged in memory (see mergeGroup), and only the planner bounds a group by
+// the target size.
+//
+// This is the detection step: an empty plan.groups means there is nothing to
+// rewrite, a clean no-op.
+func planCompaction(ctx context.Context, cat catalog.Catalog, ns, name string, targetSize int64) (*table.Table, *planResult, error) {
 	tbl, err := cat.LoadTable(ctx, catalog.ToIdentifier(ns, name))
 	if err != nil {
 		return nil, nil, loadTableErr(ns, name, err)
@@ -103,6 +112,7 @@ func planCompaction(ctx context.Context, cat *rest.Catalog, ns, name string, tar
 	if err != nil {
 		return nil, nil, fmt.Errorf("plan files for %s.%s: %w", ns, name, err)
 	}
+	tasks, live := wholeFiles(tasks)
 
 	cfg := compaction.DefaultConfig()
 	cfg.TargetFileSizeBytes = targetSize
@@ -124,32 +134,96 @@ func planCompaction(ctx context.Context, cat *rest.Catalog, ns, name string, tar
 			TotalSizeBytes: g.TotalSizeBytes,
 		}
 	}
+	if !sorted {
+		planned := rewrittenFiles(groups)
+		byPartition := map[string]int{} // partition to the index of its group
+		for _, t := range tasks {
+			named := slices.ContainsFunc(t.DeleteFiles, func(d iceberg.DataFile) bool {
+				return names(d, t.File.FilePath(), live)
+			})
+			if !named || planned[t.File.FilePath()] {
+				continue
+			}
+			key := fmt.Sprint(t.File.SpecID(), t.File.Partition())
+			i, ok := byPartition[key]
+			if !ok {
+				i = len(groups)
+				byPartition[key] = i
+				groups = append(groups, table.CompactionTaskGroup{PartitionKey: key})
+			}
+			groups[i].Tasks = append(groups[i].Tasks, t)
+			groups[i].TotalSizeBytes += t.File.FileSizeBytes()
+		}
+	}
 	return tbl, &planResult{groups: groups, plan: plan, sorted: sorted, sortKey: sortKey,
-		keep: keptDeletes(tasks, groups)}, nil
+		keep: keptDeletes(live, tasks, groups)}, nil
+}
+
+// wholeFiles returns one task per data file, covering all of the file, and the
+// set of those files' paths. PlanFiles returns a Parquet file larger than the
+// table's read.split.target-size as one task per run of row groups, and a
+// rewrite replaces files: a group lists each file once and reads all of it.
+func wholeFiles(tasks []table.FileScanTask) ([]table.FileScanTask, map[string]bool) {
+	live := map[string]bool{}
+	var files []table.FileScanTask
+	for _, t := range tasks {
+		if live[t.File.FilePath()] {
+			continue
+		}
+		live[t.File.FilePath()] = true
+		t.Start, t.Length = 0, t.File.FileSizeBytes()
+		files = append(files, t)
+	}
+	return files, live
+}
+
+// filePathBoundID is the field id under which duckdb-iceberg 5edc45f0 writes the
+// bounds of a position-delete file's file_path column. iceberg-go reads them
+// under 2147483546, the id the Iceberg spec gives that column.
+const filePathBoundID = 2147483646
+
+// names reports whether position-delete file d names the data file at path. A
+// delete file whose file_path bounds are equal and are the path of a data file
+// of the table (live) names that file alone. Any other delete file counts as
+// naming every data file it is attached to, which rewrites more files and
+// loses no delete.
+func names(d iceberg.DataFile, path string, live map[string]bool) bool {
+	lower, upper := d.LowerBoundValues()[filePathBoundID], d.UpperBoundValues()[filePathBoundID]
+	return !bytes.Equal(lower, upper) || !live[string(lower)] || string(lower) == path
+}
+
+// rewrittenFiles returns the paths of the data files the groups rewrite.
+func rewrittenFiles(groups []table.CompactionTaskGroup) map[string]bool {
+	paths := map[string]bool{}
+	for _, g := range groups {
+		for _, t := range g.Tasks {
+			paths[t.File.FilePath()] = true
+		}
+	}
+	return paths
 }
 
 // keptDeletes returns the delete files a rewrite of groups must leave in place:
-// every one attached to a data file no group rewrites. iceberg-go removes each
-// delete file attached to a file it rewrites and leaves it to the caller to keep
-// one that still applies to a file outside the rewrite. duckdb-iceberg 5edc45f0,
-// the DuckDB 1.5 line the base image builds, writes no referenced_data_file for a
-// v2 delete file, so iceberg-go attaches it to every data file of its partition, and a partition rewritten only in part would lose the deletes of the
-// files left in it. duckdb-iceberg's line for DuckDB 2.0 writes
-// referenced_data_file, which ties each delete file to the one data file it names.
-func keptDeletes(tasks []table.FileScanTask, groups []table.CompactionTaskGroup) map[string]bool {
-	rewritten := map[string]bool{}
-	for _, g := range groups {
-		for _, t := range g.Tasks {
-			rewritten[t.File.FilePath()] = true
-		}
-	}
+// every one that names (see names) a data file no group rewrites. iceberg-go
+// removes each delete file attached to a file it rewrites and leaves it to the
+// caller to keep one that still applies to a file outside the rewrite.
+// duckdb-iceberg 5edc45f0, the DuckDB 1.5 line the base image builds, writes no
+// referenced_data_file for a v2 delete file, so iceberg-go attaches it to every
+// data file of its partition, and a partition rewritten only in part would lose
+// the deletes of the files left in it. duckdb-iceberg's line for DuckDB 2.0
+// writes referenced_data_file, which ties each delete file to the one data file
+// it names.
+func keptDeletes(live map[string]bool, tasks []table.FileScanTask, groups []table.CompactionTaskGroup) map[string]bool {
+	rewritten := rewrittenFiles(groups)
 	kept := map[string]bool{}
 	for _, t := range tasks {
 		if rewritten[t.File.FilePath()] {
 			continue
 		}
 		for _, d := range t.DeleteFiles {
-			kept[d.FilePath()] = true
+			if names(d, t.File.FilePath(), live) {
+				kept[d.FilePath()] = true
+			}
 		}
 	}
 	return kept
@@ -180,6 +254,7 @@ func rewrite(ctx context.Context, tbl *table.Table, p *planResult, targetSize in
 	txn := tbl.NewTransaction()
 	rw := txn.NewRewrite(nil)
 	res := &table.RewriteResult{}
+	dropped := map[string]bool{}
 
 	for _, g := range p.groups {
 		var gr table.CompactionGroupResult
@@ -192,9 +267,14 @@ func rewrite(ctx context.Context, tbl *table.Table, p *planResult, targetSize in
 		if err != nil {
 			return nil, fmt.Errorf("rewrite data files: %w", err)
 		}
+		// iceberg-go offers a delete file with every group that holds a file it
+		// is attached to, and the rewrite commit refuses one listed twice.
 		gr.SafePosDeletes = slices.DeleteFunc(gr.SafePosDeletes, func(d iceberg.DataFile) bool {
-			return p.keep[d.FilePath()]
+			return p.keep[d.FilePath()] || dropped[d.FilePath()]
 		})
+		for _, d := range gr.SafePosDeletes {
+			dropped[d.FilePath()] = true
+		}
 		rw.ApplyResult(gr)
 		res.RewrittenGroups++
 		res.AddedDataFiles += len(gr.NewDataFiles)

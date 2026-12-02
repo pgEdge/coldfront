@@ -1,8 +1,9 @@
 # Compacting the Cold Tier
 
 `cmd/compactor` keeps a cold-tier Iceberg table healthy: it compacts each
-partition's small Parquet files into fewer large ones, expires old snapshots,
-and removes orphan files. ColdFront's cold tier writes one Parquet file per
+partition's small Parquet files into fewer large ones, applies the row deletes
+that cold writes leave in position-delete files, expires old snapshots, and
+removes orphan files. ColdFront's cold tier writes one Parquet file per
 append and nothing else reclaims the resulting bloat, so without maintenance a
 busy table accumulates tens of thousands of tiny files and an unbounded
 snapshot history. The compactor is a standalone static binary built on
@@ -46,9 +47,13 @@ run and how aggressively each reclaims:
 | `--version` |  | Prints the version and exits. |
 | `--dry-run` | off | Reports what each step would do and changes nothing; for snapshot expiry it stages the same expiry the real run commits and reports how many snapshots it would expire and keep. |
 
-Compaction always runs (a no-op when no partition has enough small files);
-`--expire-snapshots` and `--orphans` are opt-in. A typical maintenance pass
-looks like this:
+Compaction always runs (a no-op when there is no file to rewrite);
+`--expire-snapshots` and `--orphans` are opt-in. Run the compactor after a cold
+`UPDATE`, `DELETE` or `MERGE` that changes many rows, because the
+position-delete files that the statement writes slow every query on the table
+until a compaction rewrites the data files that the delete files name. The
+[How It Works](#how-it-works) section lists the files that a compaction
+rewrites. A typical maintenance pass looks like this:
 
 ```text
 compactor --table events --expire-snapshots --orphans
@@ -86,18 +91,27 @@ requested steps, each under a bakery claim on that table:
   with five or more delete files, bin-packing them partition by partition into
   larger files under their partition and preserving every row (existing deletes
   are applied). A partition, and each bin within it, needs at least five such
-  files, so a partition with fewer is left alone. When the table property
+  files, so a partition with fewer is left alone. Compaction also rewrites
+  each data file that has deleted rows, whatever the size of the file and the
+  number of files in its partition, and removes a position-delete file once
+  the rewrite has applied the file to every data file it names. A delete file
+  that does not record one data file of the table counts as naming every data
+  file it applies to. A query reads all of a table's position-delete files,
+  whichever partitions the query reads, so a delete file slows every query on
+  the table until a compaction removes the file. When the table property
   `coldfront.sort-key` names a column, the compactor sorts each group on that
-  column as it rewrites the group. If the column does not exist, the compactor
-  skips with a `NOT compacted` warning and the other steps still run.
-  iceberg-go scopes each position-delete file to its own partition, so a
-  rewrite leaves a skipped partition's delete files in place. A delete file
-  also stays while any data file it can apply to is left out of the rewrite.
+  column as it rewrites the group. The compactor sorts a group in memory, so
+  the compactor does not rewrite a data file of such a table for its deleted
+  rows alone, and the data file keeps its delete files until the size rule or
+  the five-delete-file rule selects it. If the column does not exist, the
+  compactor skips with a `NOT compacted` warning and the other steps still
+  run. iceberg-go scopes each position-delete file to its own partition.
   duckdb-iceberg on DuckDB 1.5 writes no `referenced_data_file` for a delete
-  file, so iceberg-go attaches it to every data file of its partition, and a
-  partition rewritten only in part keeps all of its delete files.
-  duckdb-iceberg's DuckDB 2.0 line writes `referenced_data_file`, which ties
-  each delete file to the one data file it names.
+  file, so iceberg-go attaches it to every data file of its partition. The
+  compactor reads the data file that a delete file names from the `file_path`
+  bounds that duckdb-iceberg records for the delete file. duckdb-iceberg's
+  DuckDB 2.0 line writes `referenced_data_file`, which ties each delete file to
+  the one data file it names.
 - Snapshot expiry is age-driven: it drops snapshots older than
   `--expire-older-than` (always keeping the current snapshot and at least
   `--expire-retain-last`) and, by default, deletes the data and manifest files

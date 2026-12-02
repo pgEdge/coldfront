@@ -66,6 +66,14 @@ this project adheres to
 - A top-level dual-tier `UPDATE` or `DELETE` reports its own command tag with
   the hot rows it changed (`UPDATE n`, `DELETE n`) and returns no result set.
   The statement reported `SELECT n` and returned the hot rows it changed.
+- The compactor rewrites every data file that has deleted rows, whatever the
+  size of the file, and removes a position-delete file once it has rewritten
+  every data file that the delete file names. A partition with fewer than five
+  small files kept the delete files of a cold `UPDATE`, `DELETE` or `MERGE`,
+  and every query on the table read them. The compactor does not rewrite a
+  data file of a table with a `coldfront.sort-key` property for its deleted
+  rows alone. The dry run reports the files to rewrite out of the files
+  scanned.
 
 ### Fixed
 

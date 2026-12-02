@@ -52,6 +52,11 @@ tables:
   on`, at your own risk: pg_duckdb commits the Iceberg snapshot at
   `PRE_COMMIT`, so a backend crash between that and the PostgreSQL commit
   record keeps the cold write and loses the PostgreSQL writes.
+- A cold `UPDATE`, `DELETE` or `MERGE` records the rows it changes or removes
+  in position-delete files. A query reads all of a table's position-delete
+  files, whichever partitions the query reads, so the files slow every query
+  on the table until a compaction rewrites the data files that the delete
+  files name (see [Compacting the Cold Tier](compaction.md)).
 - In decoupled mode, pg_duckdb commits the Iceberg snapshot at PRE_COMMIT, so a
   backend crash after that but before the PG commit record leaves the Iceberg
   write committed and the PG side lost. A crash after the Parquet upload but

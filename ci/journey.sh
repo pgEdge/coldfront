@@ -8553,11 +8553,12 @@ story_partitioned_cold_tables() {
 
     # TC-190: compaction of a partitioned table with deletes. Month A holds six
     # small files and month B two, each month with deleted rows. The compactor
-    # rewrites A alone (B is under MinInputFiles) and must leave B's delete file
-    # where it is. The engine writes a delete file's file_path bounds under
-    # DuckDB's own field id, which iceberg-go does not read, so what keeps B's
-    # delete file out of A's rewrite is iceberg-go scoping each delete file to
-    # its own partition. Without that, B's deleted row would come back.
+    # merges A's six files. B is under MinInputFiles, and there the compactor
+    # rewrites the one file a delete file names and leaves the other, which has
+    # the same delete file attached: the engine writes a delete file's file_path
+    # bounds under DuckDB's own field id, which iceberg-go does not read, so
+    # iceberg-go attaches each delete file to every data file of its partition.
+    # Every delete file goes with the files it names.
     require_compactor || return
     q "$HOST" "SELECT coldfront.create_iceberg_table('public','tccomp','$cols'::jsonb, '{month(ts)}');" >/dev/null 2>&1
     local i
@@ -8570,39 +8571,65 @@ story_partitioned_cold_tables() {
     else
         fail "TC-190: compaction failed, see $TMPD/tccomp.log"; tail -3 $TMPD/tccomp.log
     fi
-    assert_eq "TC-190: month A merged into one file, month B left alone" "3" "$(ice_files ice.public.tccomp '\.parquet')"
+    assert_contains "TC-190: the compactor rewrites month A and the one named file of month B" \
+        "compacted: 7 files -> 1" "$(cat "$TMPD/tccomp.log")"
+    assert_eq "TC-190: month A merged into one file, month B's other file left alone" "2" "$(ice_files ice.public.tccomp '\.parquet')"
     assert_eq "TC-190: deleted rows stay deleted after compaction" "5" "$(q "$HOST" "SELECT count(*) FROM public.tccomp;")"
-    assert_eq "TC-190: the skipped month keeps its delete file" "1" \
-        "$(q "$HOST" "SELECT coldfront.ensure_attached(); SELECT r['n'] FROM duckdb.query('SELECT count(*) AS n FROM iceberg_metadata(''ice.public.tccomp'') WHERE status <> ''DELETED'' AND content = ''POSITION_DELETES''') AS t(r);" | tail -1)"
+    assert_eq "TC-190: no delete file is left" "0" "$(ice_deletes ice.public.tccomp)"
 
-    # TC-229: a file the compactor leaves alone inside a partition it rewrites.
-    # Month A holds one file at or above 75% of the 1 MiB target and five small
-    # ones, and the DELETE removes a row from the large file. A delete file
-    # attaches to every data file of its partition, so the five small files the
-    # compactor rewrites have the large file's delete file attached, and that
-    # delete file must stay or the deleted row comes back.
-    q "$HOST" "SELECT coldfront.create_iceberg_table('public','tcskip','$cols'::jsonb, '{month(ts)}');" >/dev/null 2>&1
-    q "$HOST" "INSERT INTO public.tcskip SELECT i, ($m) + interval '1 day', md5(i::text) || md5((i * 7)::text) FROM generate_series(1, 27000) AS g(i);" >/dev/null 2>&1
-    for i in 1 2 3 4 5; do q "$HOST" "INSERT INTO public.tcskip VALUES ($((27000 + i)), ($m) + interval '$i days', 'small');" >/dev/null 2>&1; done
+    # TC-229: a file the compactor leaves alone on a sorted table. A decoupled
+    # table with a vector column is sorted on its cluster column, so the size
+    # planner alone picks its files. The table holds one file at or above 75% of
+    # the 1 MiB target and five small ones, and the DELETE removes a row from
+    # the large file. A delete file attaches to every data file of its
+    # partition, so the five small files the compactor rewrites have the large
+    # file's delete file attached, and that delete file must stay or the deleted
+    # row comes back.
+    q "$HOST" "SELECT coldfront.create_iceberg_table('public','tcskip','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"ts\",\"type\":\"timestamptz\"},{\"name\":\"status\",\"type\":\"text\"},{\"name\":\"embedding\",\"type\":\"vector(3)\"}]'::jsonb);" >/dev/null 2>&1
+    q "$HOST" "INSERT INTO public.tcskip SELECT i, ($m) + interval '1 day', md5(i::text) || md5((i * 7)::text), ARRAY[1,0,0]::real[] FROM generate_series(1, 27000) AS g(i);" >/dev/null 2>&1
+    for i in 1 2 3 4 5; do q "$HOST" "INSERT INTO public.tcskip VALUES ($((27000 + i)), ($m) + interval '$i days', 'small', ARRAY[$i,0,0]::real[]);" >/dev/null 2>&1; done
     q "$HOST" "DELETE FROM public.tcskip WHERE id = 1;" >/dev/null 2>&1
-    assert_eq "TC-229: one large file and five small ones in one month" "6" "$(ice_files ice.public.tcskip '\.parquet')"
+    assert_eq "TC-229: one large file and five small ones" "6" "$(ice_files ice.public.tcskip '\.parquet')"
     assert_eq "TC-229: 27005 rows written, one deleted" "27004" "$(q "$HOST" "SELECT count(*) FROM public.tcskip;")"
     # The pinned duckdb-iceberg writes no referenced_data_file for the delete
-    # file, which is why it attaches to every data file of the month. This check
-    # fails once the pin writes one, as duckdb-iceberg's line for DuckDB 2.0 does.
-    # It reads the manifest from the object store with the storage secret, which
-    # vended credentials do not provide, so the static-credential cells run it.
+    # file, which is why it attaches to every data file of its partition, and
+    # writes the delete file's file_path bounds under field id 2147483646, where
+    # the compactor reads the data file it names (filePathBoundID in
+    # cmd/compactor/compact.go). The first check fails once the pin writes a
+    # referenced_data_file, as duckdb-iceberg's line for DuckDB 2.0 does, and the
+    # second once the pin stops writing those bounds. Both read the manifest from
+    # the object store with the storage secret, which vended credentials do not
+    # provide, so the static-credential cells run them.
     if vended_creds; then
-        note "TC-229: vended creds; skipping the manifest read of the referenced_data_file check"
+        note "TC-229: vended creds; skipping the manifest read of the referenced_data_file and file_path bounds checks"
     else
         local mf; mf=$(q "$HOST" "SELECT coldfront.ensure_attached(); SELECT r['p'] FROM duckdb.query('SELECT manifest_path AS p FROM iceberg_metadata(''ice.public.tcskip'') WHERE content = ''POSITION_DELETES'' LIMIT 1') AS t(r);" | tail -1)
         assert_eq "TC-229: duckdb-iceberg writes no referenced_data_file for the delete file" "1/1" \
             "$(q "$HOST" "SELECT coldfront.ensure_attached(); SELECT r['f'] FROM duckdb.query('SELECT (count(*) FILTER (WHERE json_extract_string(to_json(data_file), ''\$.referenced_data_file'') IS NULL))::varchar || ''/'' || count(*)::varchar AS f FROM read_avro(''$mf'') WHERE data_file.content = 1') AS t(r);" | tail -1)"
+        assert_eq "TC-229: duckdb-iceberg writes the delete file's file_path bounds, a data file's path, under field id 2147483646" "1/1" \
+            "$(q "$HOST" "SELECT coldfront.ensure_attached(); SELECT r['f'] FROM duckdb.query('SELECT (count(*) FILTER (WHERE json_extract_string(to_json(data_file), ''\$.lower_bounds.\"2147483646\"'') = json_extract_string(to_json(data_file), ''\$.upper_bounds.\"2147483646\"'') AND json_extract_string(to_json(data_file), ''\$.lower_bounds.\"2147483646\"'') IN (SELECT file_path FROM iceberg_metadata(''ice.public.tcskip''))))::varchar || ''/'' || count(*)::varchar AS f FROM read_avro(''$mf'') WHERE data_file.content = 1') AS t(r);" | tail -1)"
     fi
     assert_contains "TC-229: the compactor rewrites the five small files and leaves the large one" \
         "compacted: 5 files -> 1" "$(compactor --table tcskip --target-size-mb 1 2>&1)"
+    assert_eq "TC-229: the large file's delete file stays" "1" "$(ice_deletes ice.public.tcskip)"
     assert_eq "TC-229: the row deleted from the large file stays deleted" "0" "$(q "$HOST" "SELECT count(*) FROM public.tcskip WHERE id = 1;")"
     assert_eq "TC-229: every other row survives the compaction" "27004" "$(q "$HOST" "SELECT count(*) FROM public.tcskip;")"
+
+    # TC-290: the same files on a table with no sort key. The size planner
+    # bin-packs the five small files and leaves the large one out, and the
+    # compactor rewrites the large file on its own because the delete file names
+    # it. Both rewrites list the delete file, which goes once.
+    q "$HOST" "SELECT coldfront.create_iceberg_table('public','tcnamed','$cols'::jsonb, '{month(ts)}');" >/dev/null 2>&1
+    q "$HOST" "INSERT INTO public.tcnamed SELECT i, ($m) + interval '1 day', md5(i::text) || md5((i * 7)::text) FROM generate_series(1, 27000) AS g(i);" >/dev/null 2>&1
+    for i in 1 2 3 4 5; do q "$HOST" "INSERT INTO public.tcnamed VALUES ($((27000 + i)), ($m) + interval '$i days', 'small');" >/dev/null 2>&1; done
+    q "$HOST" "DELETE FROM public.tcnamed WHERE id = 1;" >/dev/null 2>&1
+    assert_eq "TC-290: one large file and five small ones in one month, with one delete file" "6/1" "$(ice_files ice.public.tcnamed '\.parquet')/$(ice_deletes ice.public.tcnamed)"
+    out=$(compactor --table tcnamed --target-size-mb 1 2>&1)
+    assert_contains "TC-290: the compactor rewrites the five small files and the large file the delete file names" "compacted: 6 files -> 2" "$out"
+    assert_contains "TC-290: the delete file both rewrites list is dropped once" "1 delete file(s) dropped" "$out"
+    assert_eq "TC-290: no delete file is left" "0" "$(ice_deletes ice.public.tcnamed)"
+    assert_eq "TC-290: the row deleted from the large file stays deleted" "0" "$(q "$HOST" "SELECT count(*) FROM public.tcnamed WHERE id = 1;")"
+    assert_eq "TC-290: every other row survives the compaction" "27004" "$(q "$HOST" "SELECT count(*) FROM public.tcnamed;")"
 
     # TC-230: a sorted table whose rows are all deleted. A decoupled table with a
     # vector column is sorted on its cluster column, so the compactor merges its
@@ -8621,6 +8648,7 @@ story_partitioned_cold_tables() {
     q "$HOST" "SELECT coldfront.drop_iceberg_table('public','tcflat', true);" >/dev/null 2>&1
     q "$HOST" "SELECT coldfront.drop_iceberg_table('public','tccomp', true);" >/dev/null 2>&1
     q "$HOST" "SELECT coldfront.drop_iceberg_table('public','tcskip', true);" >/dev/null 2>&1
+    q "$HOST" "SELECT coldfront.drop_iceberg_table('public','tcnamed', true);" >/dev/null 2>&1
     q "$HOST" "SELECT coldfront.drop_iceberg_table('public','tcempty', true);" >/dev/null 2>&1
 }
 
