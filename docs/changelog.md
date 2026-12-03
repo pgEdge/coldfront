@@ -19,6 +19,10 @@ this project adheres to
 
 ### Changed
 
+- The `pgedge-coldfront` package no longer creates a `coldfront` system user
+  and group. They owned the configuration file that the package stopped
+  installing under `/etc`, and no ColdFront tool runs as them. An upgrade
+  leaves an existing `coldfront` user and group in place.
 - The app image build no longer needs a pgEdge repository client certificate.
   The published base image now includes pgvector and the PostgreSQL
   development headers the build compiles `coldfront` against, so only a build
