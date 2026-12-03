@@ -45,10 +45,9 @@ type planResult struct {
 //
 // With it, a rewrite merges each group on that column rather than appending its
 // files, so every output row group spans adjacent key values and its statistics
-// stay useful. Row group *size* is a separate property: iceberg-go cuts groups
-// only by write.parquet.row-group-limit (a row count, default 1,048,576) and
-// never reads write.parquet.row-group-size-bytes, so a table that wants small
-// groups sets the row-count property too.
+// stay useful. Row group *size* is separate: iceberg-go starts a new group at
+// write.parquet.row-group-limit rows (default 1,048,576) or once a group's
+// written bytes reach write.parquet.row-group-size-bytes (default 128 MiB).
 const sortKeyProp = "coldfront.sort-key"
 
 // sortField returns the schema field named by sortKeyProp. The bool is false when
