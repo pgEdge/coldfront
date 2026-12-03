@@ -4314,14 +4314,14 @@ BEGIN
     LOOP
         my_ticket := coldfront._loopback(format('SELECT coldfront._insert_claim(%L)', p_iceberg_table))::bigint;
         EXIT WHEN my_ticket > 0;
-        v_behind := snowflake.get_epoch(-my_ticket) - extract(epoch FROM clock_timestamp());
+        v_behind := greatest(snowflake.get_epoch(-my_ticket) - extract(epoch FROM clock_timestamp()), 0.001);
         v_slept := v_slept + v_behind;
         IF v_slept > 10 THEN
             RAISE EXCEPTION 'coldfront: this node''s clock is % s behind a peer''s open claim on %',
                 round(v_behind::numeric, 3), p_iceberg_table
                 USING HINT = 'Synchronize the nodes'' clocks with a full NTP client such as chrony.';
         END IF;
-        PERFORM pg_sleep(greatest(v_behind, 0.001));
+        PERFORM pg_sleep(v_behind);
     END LOOP;
 
     -- Wait phase — pure Ricart-Agrawala, NO timeout:

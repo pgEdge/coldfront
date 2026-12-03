@@ -608,8 +608,9 @@ pointing at the same Lakekeeper endpoint and S3 bucket:
     1. Take a fresh globally-unique ticket from `snowflake.nextval()`. A ticket
        is the node's wall clock, so the node takes no ticket older than an open
        peer claim. The writer sleeps until the node's clock has passed that
-       claim's ticket. The writer fails when a further sleep would take the
-       sleeps for one claim past ten seconds.
+       claim's ticket. The writer adds up those sleeps across every peer claim
+       that the writer waits behind. The writer fails when a further sleep
+       would take that total past ten seconds.
     2. Insert `(iceberg_table, ticket)` into `coldfront.claims` over the node's
        loopback, a libpq connection the extension's C code keeps (autonomous
        tx; replicates async via Spock). SQL reaches the loopback only through

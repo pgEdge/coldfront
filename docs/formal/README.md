@@ -397,7 +397,8 @@ faithfully because they affect protocol correctness:
   view. The model does not represent the passage of time. The sleep in
   `_claim_iceberg_lock` lasts until the node's clock has passed the peer's
   ticket. The model writes that sleep as `BeginClaim` taking a larger ticket.
-  A difference above ten seconds is an error and takes no claim.
+  Sleeps that would total more than ten seconds for one writer are an error,
+  and the writer takes no claim.
 - The deferred release, in which pg_duckdb commits the Iceberg transaction at
   `XACT_EVENT_PRE_COMMIT` and coldfront's XactCallback `DELETE`s the claim at
   `XACT_EVENT_COMMIT`, so the commit always precedes the release whatever order

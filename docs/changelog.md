@@ -106,9 +106,10 @@ this project adheres to
   disagreed by more than a few milliseconds. One of the two commits then
   failed with HTTP 409. A bakery ticket is the node's clock. A node could
   acknowledge a peer's claim and then take an older ticket. A node now takes
-  no ticket older than an open peer claim. The node's claim sleeps until the
-  node's clock has passed that ticket. The claim fails when a further sleep
-  would take its sleeps past ten seconds.
+  no ticket older than an open peer claim. A cold write on the node sleeps
+  until the node's clock has passed that claim's ticket. The cold write adds
+  up those sleeps across every peer claim that the write waits behind. The
+  cold write fails when a further sleep would take that total past ten seconds.
 
 ## [1.0.0-beta4] - 2026-11-17
 
