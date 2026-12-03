@@ -261,7 +261,7 @@ func commitDeleteFile(t *testing.T, ctx context.Context, tbl *table.Table, dataF
 	fs, err := tbl.FS(ctx)
 	check(err)
 	path := fmt.Sprintf("%s/data/deletes-%d.parquet", tbl.Location(), len(tbl.Metadata().Snapshots()))
-	check(fs.(iceio.WriteFileIO).WriteFile(path, buf.Bytes()))
+	check(fs.(iceio.WriteFileIO).WriteFile(ctx, path, buf.Bytes()))
 	b, err := iceberg.NewDataFileBuilder(tbl.Spec(), iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile,
 		nil, nil, nil, 1, int64(buf.Len()))
 	check(err)
@@ -373,11 +373,10 @@ func TestCompaction_DropsADeleteFileTwoGroupsListOnce(t *testing.T) {
 }
 
 // PlanFiles returns a file larger than read.split.target-size as one scan task
-// per run of row groups, and the size planner weighs each task at the size of
-// the whole file. One file of 1,000 rows in two or more tasks and four files of
-// one row are compacted at a target that fits the large file once with the
-// small files, and at one that fits every task of it with them. The plan lists
-// each file once, and the table keeps every row.
+// per run of row groups. One file of 1,000 rows in two or more tasks and four
+// files of one row are compacted at a target that fits the large file once with
+// the small files, and at one that fits every task of it with them. The plan
+// lists each file once, and the table keeps every row.
 func TestCompaction_KeepsEveryRowOfASplitFile(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

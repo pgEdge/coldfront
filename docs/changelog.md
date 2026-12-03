@@ -74,6 +74,9 @@ this project adheres to
   data file of a table with a `coldfront.sort-key` property for its deleted
   rows alone. The dry run reports the files to rewrite out of the files
   scanned.
+- The compactor's `--orphans` step refuses a table whose `gc.enabled` property
+  is `false`, as `--expire-snapshots` does, because another table can
+  reference the files under its location. ColdFront does not set the property.
 
 ### Fixed
 
