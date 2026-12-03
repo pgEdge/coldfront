@@ -107,8 +107,8 @@ this project adheres to
   failed with HTTP 409. A bakery ticket is the node's clock. A node could
   acknowledge a peer's claim and then take an older ticket. A node now takes
   no ticket older than an open peer claim. The node's claim sleeps until the
-  node's clock has passed that ticket. The claim fails when that ticket is
-  more than ten seconds ahead of the node's clock.
+  node's clock has passed that ticket. The claim fails once its sleeps add up
+  to more than ten seconds.
 
 ## [1.0.0-beta4] - 2026-11-17
 

@@ -4255,6 +4255,7 @@ DECLARE
     my_ticket         bigint;
     v_poll            int      := 0;
     v_behind          double precision;
+    v_slept           double precision := 0;
     -- coldfront.peer_alive_window_ms (superuser-only): a peer whose walsender
     -- has not replied within this window is treated as already acked (the
     -- R-A dead-peer escape); raise it on slow or lossy links, together with
@@ -4314,7 +4315,8 @@ BEGIN
         my_ticket := coldfront._loopback(format('SELECT coldfront._insert_claim(%L)', p_iceberg_table))::bigint;
         EXIT WHEN my_ticket > 0;
         v_behind := snowflake.get_epoch(-my_ticket) - extract(epoch FROM clock_timestamp());
-        IF v_behind > 10 THEN
+        v_slept := v_slept + v_behind;
+        IF v_slept > 10 THEN
             RAISE EXCEPTION 'coldfront: this node''s clock is % s behind a peer''s open claim on %',
                 round(v_behind::numeric, 3), p_iceberg_table
                 USING HINT = 'Synchronize the nodes'' clocks with a full NTP client such as chrony.';

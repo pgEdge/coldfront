@@ -5007,29 +5007,34 @@ story_mesh_substrate() {
 # once: both would hold the bakery. No clock is touched here. A peer inserts a
 # claim whose ticket is its own id some seconds ahead: db1's claim fails against
 # one a minute ahead, and against one three seconds ahead it sleeps until its
-# clock has passed that ticket and takes a newer one.
+# clock has passed that ticket and takes a newer one. Behind two claims in a
+# row, six seconds each, it fails when the sleeps would pass ten seconds.
 # ───────────────────────────────────────────────────────────────────────────
 story_mesh_ticket_order() {
     step "TC-291: a node takes no ticket older than an open peer claim"
     local PARR; read -ra PARR <<< "$PEERS"
     [ "${#PARR[@]}" -ge 1 ] || { fail "mesh: no --peers given"; return; }
     local p1="${PARR[0]}" ref='"ice"."public"."ticketprobe"' ms ahead seen out
-    for ms in 60000 3000; do
+    for ms in 60000 3000 6000; do
         # A snowflake id holds its milliseconds from bit 22 up.
         ahead=$(q "$p1" "SELECT snowflake.nextval() + ($ms::bigint << 22);")
         seen="SELECT count(*) FROM coldfront.claims WHERE ticket = $ahead"
         q "$p1" "INSERT INTO coldfront.claims (iceberg_table, ticket) VALUES ('$ref', $ahead);" >/dev/null
         for _ in $(seq 1 40); do [ "$(q "$HOST" "$seen;")" = 1 ] && break; sleep 0.25; done
+        # While db1 sleeps behind the six-second claim, the peer opens one nine seconds ahead.
+        if [ "$ms" = 6000 ]; then (sleep 3; q "$p1" "INSERT INTO coldfront.claims (iceberg_table, ticket) VALUES ('$ref', snowflake.nextval() + (9000::bigint << 22));" >/dev/null) & fi
         # The first value is the precondition: db1's clock is behind the claim.
-        out=$(q_may "$HOST" "SELECT (snowflake.nextval() < $ahead)::text || '|' || (coldfront._claim_iceberg_lock('$ref') > $ahead)::text;")
-        if [ "$ms" = 60000 ]; then
-            assert_contains "TC-291: db1's claim fails against a peer claim a minute ahead of its clock" \
+        # Bounded on both sides, so a claim that never returns fails the assertion.
+        out=$(timeout 30 docker exec -e PGUSER="$CF_DBUSER" -e PGDATABASE="$CF_DBNAME" -e PGOPTIONS="-c statement_timeout=25s" \
+            "$HOST" "$CF_PSQL" -tA -c "SELECT (snowflake.nextval() < $ahead)::text || '|' || (coldfront._claim_iceberg_lock('$ref') > $ahead)::text;" 2>&1 || true)
+        if [ "$ms" != 3000 ]; then
+            assert_contains "TC-291: db1's claim fails when its sleeps would pass ten seconds (first peer claim $ms ms ahead)" \
                 "behind a peer's open claim" "$out"
         else
             assert_eq "TC-291: db1's claim waits out a peer claim three seconds ahead and takes a newer ticket" \
                 "true|true" "$out"
         fi
-        q "$p1" "DELETE FROM coldfront.claims WHERE ticket = $ahead;" >/dev/null
+        q "$p1" "DELETE FROM coldfront.claims WHERE iceberg_table = '$ref' AND snowflake.get_node(ticket) = coldfront.node_id();" >/dev/null
         for _ in $(seq 1 40); do [ "$(q "$HOST" "$seen;")" = 0 ] && break; sleep 0.25; done
         q "$HOST" "DELETE FROM coldfront.claims WHERE iceberg_table = '$ref';" >/dev/null
     done
