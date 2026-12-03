@@ -3827,8 +3827,8 @@ END $$;
 --
 -- Bakery rule (Ricart-Agrawala). Each writer:
 --   1. Takes the node-local advisory xact lock for the table, then INSERTs
---      its claim in the loopback's own transaction (_insert_claim). Spock
---      replicates it.
+--      its claim in the loopback's own transaction (_insert_claim), once its
+--      ticket is larger than every open peer claim's. Spock replicates it.
 --   2. Each peer acks the claim at once, or defers the ack while it holds a
 --      smaller-ticket claim on the same table (_on_claim_apply).
 --   3. Polls locally until no smaller same-node ticket remains and every
@@ -4161,15 +4161,18 @@ ALTER TABLE coldfront.claims ENABLE ALWAYS TRIGGER coldfront_claim_release;
 
 -- coldfront._insert_claim is the claim's own transaction: _claim_iceberg_lock
 -- runs it on the loopback, and every lock taken here ends with that
--- transaction, on commit or error alike. It returns the new ticket.
+-- transaction, on commit or error alike. It returns the new ticket, or a
+-- negative number when it takes none.
 --
 -- The table's claim key is taken before the ticket and held to the commit.
 -- Paired with the shared key in _on_claim_apply, it closes the "we have a
 -- ticket but the row isn't visible yet" window where a peer trigger could
 -- otherwise ack us prematurely. A peer claim that arrives before the key is
--- taken meets no ticket of ours, and snowflake's monotonic timestamp
--- guarantees any future ticket of ours is larger than the peer's, so acking
--- the peer is the correct R-A choice.
+-- taken meets no ticket of ours and is acked, so a ticket of ours must then be
+-- larger than the peer's. A ticket is this node's wall clock, which may be
+-- behind the peer's: while a peer claim with a larger ticket is open, the
+-- function takes none and returns that ticket negated, and _claim_iceberg_lock
+-- sleeps until this node's clock has passed it.
 --
 -- The reap runs after the key, so its snapshot sees every claim committed
 -- before it. The caller holds the table's xact lock, which proves no live local
@@ -4191,8 +4194,16 @@ DECLARE
     v_other  text[] := '{}';
     v_tbl    text;
     v_ticket bigint;
+    v_peer   bigint;
 BEGIN
     PERFORM pg_advisory_xact_lock(hashtext('coldfront_claim:' || p_iceberg_table));
+    v_ticket := snowflake.nextval();
+    SELECT max(c.ticket) INTO v_peer FROM coldfront.claims c
+     WHERE c.iceberg_table = p_iceberg_table
+       AND snowflake.get_node(c.ticket) <> my_node;
+    IF v_ticket < v_peer THEN
+        RETURN -v_peer;
+    END IF;
     FOR v_tbl IN SELECT DISTINCT c.iceberg_table FROM coldfront.claims c
                   WHERE snowflake.get_node(c.ticket) = my_node
                     AND c.iceberg_table <> p_iceberg_table LOOP
@@ -4213,8 +4224,7 @@ BEGIN
            AND NOT EXISTS (SELECT 1 FROM coldfront.claims c WHERE c.ticket = a.ticket)
     )
     INSERT INTO coldfront.claims (iceberg_table, ticket)
-    VALUES (p_iceberg_table, snowflake.nextval())
-    RETURNING ticket INTO v_ticket;
+    VALUES (p_iceberg_table, v_ticket);
     RETURN v_ticket;
 END $$;
 
@@ -4244,6 +4254,7 @@ DECLARE
     v_missing         text;
     my_ticket         bigint;
     v_poll            int      := 0;
+    v_behind          double precision;
     -- coldfront.peer_alive_window_ms (superuser-only): a peer whose walsender
     -- has not replied within this window is treated as already acked (the
     -- R-A dead-peer escape); raise it on slow or lossy links, together with
@@ -4296,8 +4307,20 @@ BEGIN
     -- lock taken there ends with that transaction, on commit or error alike, and
     -- the loopback session only touches coldfront.claims and coldfront.claim_acks
     -- (never a tiered view), so the lazy 'ice' attach never fires in it. No
-    -- sync-rep: R-A's ack barrier replaces it.
-    my_ticket := coldfront._loopback(format('SELECT coldfront._insert_claim(%L)', p_iceberg_table))::bigint;
+    -- sync-rep: R-A's ack barrier replaces it. A negative result is no ticket
+    -- taken, behind an open peer claim: sleep until this node's clock has passed
+    -- that claim's ticket, then ask again.
+    LOOP
+        my_ticket := coldfront._loopback(format('SELECT coldfront._insert_claim(%L)', p_iceberg_table))::bigint;
+        EXIT WHEN my_ticket > 0;
+        v_behind := snowflake.get_epoch(-my_ticket) - extract(epoch FROM clock_timestamp());
+        IF v_behind > 10 THEN
+            RAISE EXCEPTION 'coldfront: this node''s clock is % s behind a peer''s open claim on %',
+                round(v_behind::numeric, 3), p_iceberg_table
+                USING HINT = 'Synchronize the nodes'' clocks with a full NTP client such as chrony.';
+        END IF;
+        PERFORM pg_sleep(greatest(v_behind, 0.001));
+    END LOOP;
 
     -- Wait phase — pure Ricart-Agrawala, NO timeout:
     --   (a) Same-node-min: I must be the minimum-ticket holder among

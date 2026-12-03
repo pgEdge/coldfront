@@ -102,6 +102,13 @@ this project adheres to
   `COMMIT` inside a transaction block with "Writing to DuckDB and Postgres
   tables in the same transaction block is not supported", and both tiers
   rolled back.
+- Two nodes could both hold the bakery for one table when their clocks
+  disagreed by more than a few milliseconds. One of the two commits then
+  failed with HTTP 409. A bakery ticket is the node's clock. A node could
+  acknowledge a peer's claim and then take an older ticket. A node now takes
+  no ticket older than an open peer claim. The node's claim sleeps until the
+  node's clock has passed that ticket. The claim fails when that ticket is
+  more than ten seconds ahead of the node's clock.
 
 ## [1.0.0-beta4] - 2026-11-17
 

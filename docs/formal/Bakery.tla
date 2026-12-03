@@ -181,6 +181,11 @@ CONSTANTS Writers,
                           \* reads the first's registry row. FALSE = no claim,
                           \* where each node's preflight reads only its own registry
                           \* and both pass inside the replication window.
+          TicketFloor,    \* coldfront._insert_claim taking no ticket below an open
+                          \* peer claim. FALSE = the node's wall clock alone: a
+                          \* node whose clock is behind acks a peer's claim, takes
+                          \* a smaller ticket, and is acked back at once, so both
+                          \* clear the bakery.
           SameNodeLock    \* coldfront._claim_iceberg_lock's node-local advisory xact
                           \* lock: TRUE = at most ONE cold writer per node is in the
                           \* bakery at a time (the deployment fix). FALSE = same-node
@@ -201,6 +206,7 @@ ASSUME /\ Writers # {}
        /\ SafeAcks      \in BOOLEAN
        /\ AtomicAckCheck \in BOOLEAN
        /\ AdoptClaims   \in BOOLEAN
+       /\ TicketFloor   \in BOOLEAN
        /\ SameNodeLock  \in BOOLEAN
 
 NoTicket == 0
@@ -211,7 +217,9 @@ MinT(S)  == CHOOSE m \in S : \A x \in S : m <= x
 
 (*--algorithm Bakery
 variables
-  next_ticket = 1,
+  \* Every ticket taken so far, with the node that took it. A ticket is a
+  \* snowflake id, the taking node's wall clock.
+  issued = {},
 
   \* Per-NODE LOCAL view of coldfront.claims.  Writers on the same node
   \* share one view (one PG instance, one claims table); asymmetric apply
@@ -324,6 +332,17 @@ define
   \* holds the table's claim key.
   InFlight(t) == \E nd \in Nodes : \E x \in inflight[nd] : x.t = t
 
+  \* The tickets node nd can take next: unused and above nd's earlier ones.
+  \* Which of them nd's clock produces is not the model's to say, so BeginClaim
+  \* takes any. A clock runs at most MaxTickets - Cardinality(Writers) tickets
+  \* ahead of the number taken; at 0, tickets come out in the order they are
+  \* taken. TicketFloor leaves out a ticket below a peer claim in nd's view:
+  \* nd has acked that claim, or deferred it behind a claim of its own.
+  FreeTickets(nd) ==
+    { t \in 1 .. (Cardinality(issued) + 1 + MaxTickets - Cardinality(Writers)) :
+        /\ \A x \in issued : x[1] # t /\ (x[2] = nd => x[1] < t)
+        /\ TicketFloor => \A c \in claims[nd] : c.n = nd \/ c.t < t }
+
   \* Safety properties (all HOLD).
   NoLakekeeperConflict ==
     \A w \in Writers : decision[w] # "lk_409"
@@ -429,16 +448,16 @@ begin
     \* orphan DELETE fires _on_claim_release, so a deferral queued behind the
     \* orphan is forwarded rather than stranded.
     await Live(self) /\ \E p \in Writers : p # self /\ Live(p);
-    await next_ticket <= MaxTickets;
     await (~ SameNodeLock)
           \/ ~ \E x \in claims[Nd(self)] \cup inflight[Nd(self)] :
                  x.n = Nd(self) /\ x.w # self /\ (Live(x.w) \/ ~ Reaper);
-    with orphans = IF Reaper
+    with t \in FreeTickets(Nd(self)),
+         orphans = IF Reaper
                      THEN { x \in claims[Nd(self)] :
                               x.n = Nd(self) /\ x.w # self /\ ~ Live(x.w) }
                      ELSE {} do
-      my_ticket := next_ticket;
-      next_ticket := next_ticket + 1;
+      my_ticket := t;
+      issued := issued \cup {<<t, Nd(self)>>};
       \* Drop the orphans' own acks, then forward what was deferred behind them.
       \* Disjoint: an orphan's acks are keyed by its ticket, a forwarded ack by
       \* the deferred ticket waiting on it.
@@ -752,9 +771,9 @@ begin
 end process;
 
 end algorithm; *)
-\* BEGIN TRANSLATION (chksum(pcal) = "b2909478" /\ chksum(tla) = "40ea0d99")
-VARIABLES pc, next_ticket, claims, inflight, acks, deferred, iceberg, 
-          decision, crashed, crash_budget, registered
+\* BEGIN TRANSLATION (chksum(pcal) = "a497e45c" /\ chksum(tla) = "478b825")
+VARIABLES pc, issued, claims, inflight, acks, deferred, iceberg, decision, 
+          crashed, crash_budget, registered
 
 (* define statement *)
 Live(w)        == ~ crashed[w]
@@ -813,6 +832,17 @@ VisibleAtHome(t) == \E nd \in Nodes : \E x \in claims[nd] : x.t = t /\ x.n = nd
 InFlight(t) == \E nd \in Nodes : \E x \in inflight[nd] : x.t = t
 
 
+
+
+
+
+
+FreeTickets(nd) ==
+  { t \in 1 .. (Cardinality(issued) + 1 + MaxTickets - Cardinality(Writers)) :
+      /\ \A x \in issued : x[1] # t /\ (x[2] = nd => x[1] < t)
+      /\ TicketFloor => \A c \in claims[nd] : c.n = nd \/ c.t < t }
+
+
 NoLakekeeperConflict ==
   \A w \in Writers : decision[w] # "lk_409"
 
@@ -868,15 +898,14 @@ SurvivorProgress ==
 VARIABLES my_ticket, my_pf, parent_seen, parent_staged, ap_dst, ap_ct, 
           ap_defer, ap_behind, ap_recheck
 
-vars == << pc, next_ticket, claims, inflight, acks, deferred, iceberg, 
-           decision, crashed, crash_budget, registered, my_ticket, my_pf, 
-           parent_seen, parent_staged, ap_dst, ap_ct, ap_defer, ap_behind, 
-           ap_recheck >>
+vars == << pc, issued, claims, inflight, acks, deferred, iceberg, decision, 
+           crashed, crash_budget, registered, my_ticket, my_pf, parent_seen, 
+           parent_staged, ap_dst, ap_ct, ap_defer, ap_behind, ap_recheck >>
 
 ProcSet == (Writers) \cup {"applier"} \cup {"poker"} \cup {"crasher"}
 
 Init == (* Global variables *)
-        /\ next_ticket = 1
+        /\ issued = {}
         /\ claims = [nd \in Nodes |-> {}]
         /\ inflight = [nd \in Nodes |-> {}]
         /\ acks = {}
@@ -905,7 +934,7 @@ Init == (* Global variables *)
 Start(self) == /\ pc[self] = "Start"
                /\ Live(self)
                /\ pc' = [pc EXCEPT ![self] = "Stage"]
-               /\ UNCHANGED << next_ticket, claims, inflight, acks, deferred, 
+               /\ UNCHANGED << issued, claims, inflight, acks, deferred, 
                                iceberg, decision, crashed, crash_budget, 
                                registered, my_ticket, my_pf, parent_seen, 
                                parent_staged, ap_dst, ap_ct, ap_defer, 
@@ -918,7 +947,7 @@ Stage(self) == /\ pc[self] = "Stage"
                      ELSE /\ TRUE
                           /\ UNCHANGED parent_staged
                /\ pc' = [pc EXCEPT ![self] = "Preflight"]
-               /\ UNCHANGED << next_ticket, claims, inflight, acks, deferred, 
+               /\ UNCHANGED << issued, claims, inflight, acks, deferred, 
                                iceberg, decision, crashed, crash_budget, 
                                registered, my_ticket, my_pf, parent_seen, 
                                ap_dst, ap_ct, ap_defer, ap_behind, ap_recheck >>
@@ -930,34 +959,34 @@ Preflight(self) == /\ pc[self] = "Preflight"
                          ELSE /\ TRUE
                               /\ my_pf' = my_pf
                    /\ pc' = [pc EXCEPT ![self] = "BeginClaim"]
-                   /\ UNCHANGED << next_ticket, claims, inflight, acks, 
-                                   deferred, iceberg, decision, crashed, 
-                                   crash_budget, registered, my_ticket, 
-                                   parent_seen, parent_staged, ap_dst, ap_ct, 
-                                   ap_defer, ap_behind, ap_recheck >>
+                   /\ UNCHANGED << issued, claims, inflight, acks, deferred, 
+                                   iceberg, decision, crashed, crash_budget, 
+                                   registered, my_ticket, parent_seen, 
+                                   parent_staged, ap_dst, ap_ct, ap_defer, 
+                                   ap_behind, ap_recheck >>
 
 BeginClaim(self) == /\ pc[self] = "BeginClaim"
                     /\ Live(self) /\ \E p \in Writers : p # self /\ Live(p)
-                    /\ next_ticket <= MaxTickets
                     /\ (~ SameNodeLock)
                        \/ ~ \E x \in claims[Nd(self)] \cup inflight[Nd(self)] :
                               x.n = Nd(self) /\ x.w # self /\ (Live(x.w) \/ ~ Reaper)
-                    /\ LET orphans == IF Reaper
-                                        THEN { x \in claims[Nd(self)] :
-                                                 x.n = Nd(self) /\ x.w # self /\ ~ Live(x.w) }
-                                        ELSE {} IN
-                         /\ my_ticket' = [my_ticket EXCEPT ![self] = next_ticket]
-                         /\ next_ticket' = next_ticket + 1
-                         /\ acks' = ( acks \ { a \in acks : \E o \in orphans : a[1] = o.t } )
-                                    \cup { <<d[2], Nd(self)>> :
-                                             d \in { y \in deferred :
-                                                       y[1] = Nd(self) /\ \E o \in orphans : y[3] = o.t
-                                                       /\ ClaimLive(y[2]) } }
-                         /\ deferred' = { y \in deferred :
-                                            ~ (y[1] = Nd(self) /\ \E o \in orphans : y[3] = o.t) }
-                         /\ claims' = [nd \in Nodes |-> claims[nd] \ orphans]
-                         /\ inflight' = [inflight EXCEPT ![Nd(self)] = inflight[Nd(self)] \cup
-                                                                         {[w |-> self, t |-> my_ticket'[self], n |-> Nd(self)]}]
+                    /\ \E t \in FreeTickets(Nd(self)):
+                         LET orphans == IF Reaper
+                                          THEN { x \in claims[Nd(self)] :
+                                                   x.n = Nd(self) /\ x.w # self /\ ~ Live(x.w) }
+                                          ELSE {} IN
+                           /\ my_ticket' = [my_ticket EXCEPT ![self] = t]
+                           /\ issued' = (issued \cup {<<t, Nd(self)>>})
+                           /\ acks' = ( acks \ { a \in acks : \E o \in orphans : a[1] = o.t } )
+                                      \cup { <<d[2], Nd(self)>> :
+                                               d \in { y \in deferred :
+                                                         y[1] = Nd(self) /\ \E o \in orphans : y[3] = o.t
+                                                         /\ ClaimLive(y[2]) } }
+                           /\ deferred' = { y \in deferred :
+                                              ~ (y[1] = Nd(self) /\ \E o \in orphans : y[3] = o.t) }
+                           /\ claims' = [nd \in Nodes |-> claims[nd] \ orphans]
+                           /\ inflight' = [inflight EXCEPT ![Nd(self)] = inflight[Nd(self)] \cup
+                                                                           {[w |-> self, t |-> my_ticket'[self], n |-> Nd(self)]}]
                     /\ pc' = [pc EXCEPT ![self] = "ClaimVisible"]
                     /\ UNCHANGED << iceberg, decision, crashed, crash_budget, 
                                     registered, my_pf, parent_seen, 
@@ -970,7 +999,7 @@ ClaimVisible(self) == /\ pc[self] = "ClaimVisible"
                       /\ inflight' = [inflight EXCEPT ![Nd(self)] = inflight[Nd(self)] \
                                                                       {[w |-> self, t |-> my_ticket[self], n |-> Nd(self)]}]
                       /\ pc' = [pc EXCEPT ![self] = "WaitAcks"]
-                      /\ UNCHANGED << next_ticket, acks, deferred, iceberg, 
+                      /\ UNCHANGED << issued, acks, deferred, iceberg, 
                                       decision, crashed, crash_budget, 
                                       registered, my_ticket, my_pf, 
                                       parent_seen, parent_staged, ap_dst, 
@@ -981,11 +1010,11 @@ WaitAcks(self) == /\ pc[self] = "WaitAcks"
                      /\ SmallestOnMyNode(self, my_ticket[self])
                      /\ AllPeerNodesAcked(self, my_ticket[self])
                   /\ pc' = [pc EXCEPT ![self] = "RegisterUnderClaim"]
-                  /\ UNCHANGED << next_ticket, claims, inflight, acks, 
-                                  deferred, iceberg, decision, crashed, 
-                                  crash_budget, registered, my_ticket, my_pf, 
-                                  parent_seen, parent_staged, ap_dst, ap_ct, 
-                                  ap_defer, ap_behind, ap_recheck >>
+                  /\ UNCHANGED << issued, claims, inflight, acks, deferred, 
+                                  iceberg, decision, crashed, crash_budget, 
+                                  registered, my_ticket, my_pf, parent_seen, 
+                                  parent_staged, ap_dst, ap_ct, ap_defer, 
+                                  ap_behind, ap_recheck >>
 
 RegisterUnderClaim(self) == /\ pc[self] = "RegisterUnderClaim"
                             /\ Live(self)
@@ -994,8 +1023,8 @@ RegisterUnderClaim(self) == /\ pc[self] = "RegisterUnderClaim"
                                   ELSE /\ TRUE
                                        /\ my_pf' = my_pf
                             /\ pc' = [pc EXCEPT ![self] = "Prepare"]
-                            /\ UNCHANGED << next_ticket, claims, inflight, 
-                                            acks, deferred, iceberg, decision, 
+                            /\ UNCHANGED << issued, claims, inflight, acks, 
+                                            deferred, iceberg, decision, 
                                             crashed, crash_budget, registered, 
                                             my_ticket, parent_seen, 
                                             parent_staged, ap_dst, ap_ct, 
@@ -1007,7 +1036,7 @@ Prepare(self) == /\ pc[self] = "Prepare"
                        THEN /\ parent_seen' = [parent_seen EXCEPT ![self] = IcebergHead]
                        ELSE /\ parent_seen' = [parent_seen EXCEPT ![self] = parent_staged[self]]
                  /\ pc' = [pc EXCEPT ![self] = "Decide"]
-                 /\ UNCHANGED << next_ticket, claims, inflight, acks, deferred, 
+                 /\ UNCHANGED << issued, claims, inflight, acks, deferred, 
                                  iceberg, decision, crashed, crash_budget, 
                                  registered, my_ticket, my_pf, parent_staged, 
                                  ap_dst, ap_ct, ap_defer, ap_behind, 
@@ -1025,7 +1054,7 @@ Decide(self) == /\ pc[self] = "Decide"
                    \/ /\ decision' = [decision EXCEPT ![self] = "rolled_back"]
                       /\ UNCHANGED iceberg
                 /\ pc' = [pc EXCEPT ![self] = "Release"]
-                /\ UNCHANGED << next_ticket, claims, inflight, acks, deferred, 
+                /\ UNCHANGED << issued, claims, inflight, acks, deferred, 
                                 crashed, crash_budget, registered, my_ticket, 
                                 my_pf, parent_seen, parent_staged, ap_dst, 
                                 ap_ct, ap_defer, ap_behind, ap_recheck >>
@@ -1040,17 +1069,17 @@ Release(self) == /\ pc[self] = "Release"
                        ELSE /\ TRUE
                             /\ UNCHANGED registered
                  /\ pc' = [pc EXCEPT ![self] = "DrainForward"]
-                 /\ UNCHANGED << next_ticket, inflight, deferred, iceberg, 
-                                 decision, crashed, crash_budget, my_ticket, 
-                                 my_pf, parent_seen, parent_staged, ap_dst, 
-                                 ap_ct, ap_defer, ap_behind, ap_recheck >>
+                 /\ UNCHANGED << issued, inflight, deferred, iceberg, decision, 
+                                 crashed, crash_budget, my_ticket, my_pf, 
+                                 parent_seen, parent_staged, ap_dst, ap_ct, 
+                                 ap_defer, ap_behind, ap_recheck >>
 
 DrainForward(self) == /\ pc[self] = "DrainForward"
                       /\ Live(self)
                       /\ acks' = (acks \cup { <<d[2], Nd(self)>> :
                                                 d \in { y \in MyForwardable(self, my_ticket[self]) : ClaimLive(y[2]) } })
                       /\ pc' = [pc EXCEPT ![self] = "DrainDelete"]
-                      /\ UNCHANGED << next_ticket, claims, inflight, deferred, 
+                      /\ UNCHANGED << issued, claims, inflight, deferred, 
                                       iceberg, decision, crashed, crash_budget, 
                                       registered, my_ticket, my_pf, 
                                       parent_seen, parent_staged, ap_dst, 
@@ -1060,8 +1089,8 @@ DrainDelete(self) == /\ pc[self] = "DrainDelete"
                      /\ Live(self)
                      /\ deferred' = { x \in deferred : ~ (x[1] = Nd(self) /\ x[3] = my_ticket[self]) }
                      /\ pc' = [pc EXCEPT ![self] = "Done"]
-                     /\ UNCHANGED << next_ticket, claims, inflight, acks, 
-                                     iceberg, decision, crashed, crash_budget, 
+                     /\ UNCHANGED << issued, claims, inflight, acks, iceberg, 
+                                     decision, crashed, crash_budget, 
                                      registered, my_ticket, my_pf, parent_seen, 
                                      parent_staged, ap_dst, ap_ct, ap_defer, 
                                      ap_behind, ap_recheck >>
@@ -1100,7 +1129,7 @@ ApplyLoop == /\ pc["applier"] = "ApplyLoop"
                                                     {y \in claims'[dst] : y.n = dst /\ y.t < c.t} })
                                               ELSE NoTicket)
              /\ pc' = [pc EXCEPT !["applier"] = "ApplyEmit"]
-             /\ UNCHANGED << next_ticket, inflight, iceberg, decision, crashed, 
+             /\ UNCHANGED << issued, inflight, iceberg, decision, crashed, 
                              crash_budget, registered, my_ticket, my_pf, 
                              parent_seen, parent_staged, ap_recheck >>
 
@@ -1129,7 +1158,7 @@ ApplyEmit == /\ pc["applier"] = "ApplyEmit"
              /\ IF ~ ap_recheck'
                    THEN /\ pc' = [pc EXCEPT !["applier"] = "ApplyLoop"]
                    ELSE /\ pc' = [pc EXCEPT !["applier"] = "ApplyKey"]
-             /\ UNCHANGED << next_ticket, claims, inflight, iceberg, decision, 
+             /\ UNCHANGED << issued, claims, inflight, iceberg, decision, 
                              crashed, crash_budget, registered, my_ticket, 
                              my_pf, parent_seen, parent_staged, ap_dst, ap_ct, 
                              ap_defer, ap_behind >>
@@ -1141,7 +1170,7 @@ ApplyKey == /\ pc["applier"] = "ApplyKey"
                        /\ acks' = acks
             /\ ap_recheck' = FALSE
             /\ pc' = [pc EXCEPT !["applier"] = "ApplyLoop"]
-            /\ UNCHANGED << next_ticket, claims, inflight, deferred, iceberg, 
+            /\ UNCHANGED << issued, claims, inflight, deferred, iceberg, 
                             decision, crashed, crash_budget, registered, 
                             my_ticket, my_pf, parent_seen, parent_staged, 
                             ap_dst, ap_ct, ap_defer, ap_behind >>
@@ -1172,7 +1201,7 @@ PokeLoop == /\ pc["poker"] = "PokeLoop"
                                              ~ (y[1] = dst /\ \E o \in orphans : y[3] = o.t) }
                           /\ claims' = [nd \in Nodes |-> claims[nd] \ orphans]
             /\ pc' = [pc EXCEPT !["poker"] = "PokeLoop"]
-            /\ UNCHANGED << next_ticket, inflight, iceberg, decision, crashed, 
+            /\ UNCHANGED << issued, inflight, iceberg, decision, crashed, 
                             crash_budget, registered, my_ticket, my_pf, 
                             parent_seen, parent_staged, ap_dst, ap_ct, 
                             ap_defer, ap_behind, ap_recheck >>
@@ -1192,8 +1221,8 @@ CrashLoop == /\ pc["crasher"] = "CrashLoop"
                         /\ pc' = [pc EXCEPT !["crasher"] = "CrashLoop"]
                    ELSE /\ pc' = [pc EXCEPT !["crasher"] = "Done"]
                         /\ UNCHANGED << crashed, crash_budget >>
-             /\ UNCHANGED << next_ticket, claims, inflight, acks, deferred, 
-                             iceberg, decision, registered, my_ticket, my_pf, 
+             /\ UNCHANGED << issued, claims, inflight, acks, deferred, iceberg, 
+                             decision, registered, my_ticket, my_pf, 
                              parent_seen, parent_staged, ap_dst, ap_ct, 
                              ap_defer, ap_behind, ap_recheck >>
 
