@@ -102,6 +102,10 @@ this project adheres to
   `COMMIT` inside a transaction block with "Writing to DuckDB and Postgres
   tables in the same transaction block is not supported", and both tiers
   rolled back.
+- A compaction that rewrites a data file larger than 128 MiB keeps every row
+  of the file. With a `--target-size-mb` above the default, such a compaction
+  failed with `delete data file paths must be unique` or removed rows of the
+  file without an error.
 
 ## [1.0.0-beta4] - 2026-11-17
 
