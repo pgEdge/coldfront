@@ -5,13 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"iter"
 	"slices"
 	"strings"
 
-	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/rest"
@@ -94,7 +90,7 @@ func loadTableErr(ns, name string, err error) error {
 // leaves out are rewritten as well, whatever their size, in one more group per
 // partition: the rewrite applies the deletes, so a delete file is dropped once
 // nothing it names is left and scans stop reading it. A sorted table's groups
-// are merged in memory (see mergeGroup), and only the planner bounds a group by
+// are merged in memory (see rewrite), and only the planner bounds a group by
 // the target size.
 //
 // This is the detection step: an empty plan.groups means there is nothing to
@@ -250,8 +246,8 @@ func keptDeletes(live map[string]bool, tasks []table.FileScanTask, groups []tabl
 
 // rewrite executes the planned compaction as a single atomic rewrite snapshot
 // and commits it to the catalog. Each group goes through iceberg-go's own group
-// executor, or through mergeGroup on a sorted table, and every delete file in
-// p.keep stays in the table.
+// executor, which sorts it on a sorted table, and every delete file in p.keep
+// stays in the table.
 //
 // A sorted table merges each group on its sort column instead of concatenating
 // it. Concatenation preserves order only while a group's input ranges are
@@ -270,20 +266,25 @@ func keptDeletes(live map[string]bool, tasks []table.FileScanTask, groups []tabl
 // the claim, the stock-ordering discipline proved safe in docs/formal
 // (Bakery.cfg).
 func rewrite(ctx context.Context, tbl *table.Table, p *planResult, targetSize int64) (*table.RewriteResult, error) {
+	opts := []table.CompactionGroupOption{table.WithCompactionTargetFileSize(targetSize)}
+	if p.sorted {
+		order, err := table.NewSortOrder(table.InitialSortOrderID, []table.SortField{{
+			SourceIDs: []int{p.sortKey.ID}, Transform: iceberg.IdentityTransform{},
+			Direction: table.SortASC, NullOrder: table.NullsLast,
+		}})
+		if err != nil {
+			return nil, fmt.Errorf("sort order: %w", err)
+		}
+		opts = append(opts, table.WithCompactionSortOrder(order))
+	}
 	txn := tbl.NewTransaction()
 	rw := txn.NewRewrite(nil)
 	res := &table.RewriteResult{}
 	dropped := map[string]bool{}
 
 	for _, g := range p.groups {
-		var gr table.CompactionGroupResult
-		var err error
-		if p.sorted {
-			gr, err = mergeGroup(ctx, tbl, g, p.sortKey, targetSize)
-		} else {
-			gr, err = table.ExecuteCompactionGroup(ctx, tbl, g, table.WithCompactionTargetFileSize(targetSize),
-				table.WithCompactionScanConcurrency(readWorkers(g, targetSize)))
-		}
+		gr, err := table.ExecuteCompactionGroup(ctx, tbl, g,
+			append(opts, table.WithCompactionScanConcurrency(readWorkers(g, targetSize)))...)
 		if err != nil {
 			return nil, fmt.Errorf("rewrite data files: %w", err)
 		}
@@ -310,146 +311,4 @@ func rewrite(ctx context.Context, tbl *table.Table, p *planResult, targetSize in
 		return nil, fmt.Errorf("commit rewrite: %w", err)
 	}
 	return res, nil
-}
-
-// mergeGroup reads one group with its deletes applied, sorts it by field, and
-// writes the result back as new data files. A group is bin-packed to the
-// file-size target, so holding one is bounded by that target rather than by the
-// table.
-//
-// It drives the same two halves iceberg-go's own group executor drives, with a
-// sort between them, which is the interface its documentation points distributed
-// coordinators at. Reading through Scan.ReadTasks applies the position deletes a
-// cold UPDATE or DELETE left behind, and writing through WriteRecords produces
-// files with field ids, statistics and the table's row-group limit. Neither is
-// true of touching the Parquet directly.
-func mergeGroup(ctx context.Context, tbl *table.Table, group table.CompactionTaskGroup,
-	field iceberg.NestedField, targetSize int64) (table.CompactionGroupResult, error) {
-	var zero table.CompactionGroupResult
-	res := table.CompactionGroupResult{
-		PartitionKey:   group.PartitionKey,
-		SafePosDeletes: table.CollectSafePositionDeletes(group.Tasks),
-		BytesBefore:    group.TotalSizeBytes,
-	}
-	for _, t := range group.Tasks {
-		res.OldDataFiles = append(res.OldDataFiles, t.File)
-	}
-
-	unsorted, err := readGroupTable(ctx, tbl, group)
-	if err != nil {
-		return zero, err
-	}
-	if unsorted == nil {
-		return res, nil // every row deleted: the files go and nothing replaces them
-	}
-	defer unsorted.Release()
-
-	sorted, err := sortedByField(ctx, unsorted, field)
-	if err != nil {
-		return zero, fmt.Errorf("group %q: %w", group.PartitionKey, err)
-	}
-	defer sorted.Release()
-
-	res.NewDataFiles, res.BytesAfter, err = writeSorted(ctx, tbl, sorted, targetSize)
-	if err != nil {
-		return zero, fmt.Errorf("write merged files for group %q: %w", group.PartitionKey, err)
-	}
-	return res, nil
-}
-
-// readGroupTable reads a group's tasks with their deletes applied into one Arrow
-// table, released by the caller, or nil when the group holds no rows.
-func readGroupTable(ctx context.Context, tbl *table.Table, group table.CompactionTaskGroup) (arrow.Table, error) {
-	if len(group.Tasks) == 0 {
-		return nil, nil
-	}
-	// One reader: the sort decides the order, so a concurrent read would only
-	// shuffle its input to no effect.
-	schema, records, err := tbl.Scan(table.WithMaxConcurrency(1)).ReadTasks(ctx, group.Tasks)
-	if err != nil {
-		return nil, fmt.Errorf("read group %q: %w", group.PartitionKey, err)
-	}
-	var batches []arrow.RecordBatch
-	defer func() {
-		for _, b := range batches {
-			b.Release()
-		}
-	}()
-	for rec, err := range records {
-		if err != nil {
-			return nil, fmt.Errorf("read group %q: %w", group.PartitionKey, err)
-		}
-		rec.Retain()
-		batches = append(batches, rec)
-	}
-	if len(batches) == 0 {
-		return nil, nil
-	}
-	return array.NewTableFromRecords(schema, batches), nil
-}
-
-// sortedByField returns the table's rows reordered ascending by field, in a new
-// table released by the caller. Nulls sort last and therefore land together: a
-// row another engine appended carries no assignment, and keeping those rows
-// contiguous is what lets a probe read them in proportion to their own size
-// instead of scattering them through every row group.
-func sortedByField(ctx context.Context, unsorted arrow.Table, field iceberg.NestedField) (arrow.Table, error) {
-	idx := unsorted.Schema().FieldIndices(field.Name)
-	if len(idx) != 1 {
-		return nil, fmt.Errorf("sort column %q is not a single column of the read schema", field.Name)
-	}
-	order, err := compute.SortIndicesTable(ctx, unsorted, []compute.SortKey{{
-		ColumnIndex:   idx[0],
-		Order:         compute.SortOrderAscending,
-		NullPlacement: compute.SortNullsAtEnd,
-	}})
-	if err != nil {
-		return nil, fmt.Errorf("sort by %q: %w", field.Name, err)
-	}
-	defer order.Release()
-
-	taken, err := compute.Take(ctx, *compute.DefaultTakeOptions(),
-		compute.NewDatumWithoutOwning(unsorted), compute.NewDatumWithoutOwning(order))
-	if err != nil {
-		return nil, fmt.Errorf("reorder by %q: %w", field.Name, err)
-	}
-	sorted := taken.(*compute.TableDatum).Value
-	sorted.Retain()
-	taken.Release()
-	return sorted, nil
-}
-
-// writeSorted writes the table back through WriteRecords, clustered and
-// bin-packed to targetSize, returning the new data files and their total size.
-func writeSorted(ctx context.Context, tbl *table.Table, sorted arrow.Table, targetSize int64) ([]iceberg.DataFile, int64, error) {
-	writeOpts := []table.WriteRecordOption{table.WithClusteredWrite(), table.WithTargetFileSize(targetSize)}
-	rdr := array.NewTableReader(sorted, 0)
-	defer rdr.Release()
-
-	var (
-		files []iceberg.DataFile
-		size  int64
-	)
-	for df, err := range table.WriteRecords(ctx, tbl, sorted.Schema(), recordSeq(rdr), writeOpts...) {
-		if err != nil {
-			return nil, 0, err
-		}
-		files = append(files, df)
-		size += df.FileSizeBytes()
-	}
-	return files, size, nil
-}
-
-// recordSeq adapts an Arrow table reader to the iterator WriteRecords consumes.
-func recordSeq(rdr array.RecordReader) iter.Seq2[arrow.RecordBatch, error] {
-	return func(yield func(arrow.RecordBatch, error) bool) {
-		for rdr.Next() {
-			if !yield(rdr.RecordBatch(), nil) {
-				return
-			}
-		}
-		if err := rdr.Err(); err != nil {
-			yield(nil, err)
-		}
-	}
 }
