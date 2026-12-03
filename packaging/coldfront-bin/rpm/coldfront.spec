@@ -18,9 +18,6 @@ Source0:	%{sname}-%{version}-%{_arch}.tar.gz
 # nothing to compile here, so no BuildRequires beyond syft (installed by
 # setup_dnf_build_env) for the SBOM.
 BuildArch:	%{_arch}
-# The tools run as the coldfront service account (created in %pre).
-# shadow-utils = useradd/groupadd.
-Requires(pre):	shadow-utils
 
 %description
 ColdFront provides transparent tiered storage for PostgreSQL (hot PG + cold
@@ -48,14 +45,6 @@ install -D -m 0755 compactor   %{buildroot}%{_bindir}/compactor
 install -D -m 0644 config.example.yaml examples/config.example.yaml
 install -D -m 0644 %{sname}-sbom.json     %{buildroot}%{_datadir}/pgedge-%{sname}/%{sname}-sbom.json
 install -D -m 0644 %{sname}-sbom.json.asc %{buildroot}%{_datadir}/pgedge-%{sname}/%{sname}-sbom.json.asc
-
-%pre
-# Create the coldfront group and system user, the tools' service account.
-getent group coldfront >/dev/null || groupadd -r coldfront
-getent passwd coldfront >/dev/null || \
-    useradd -r -g coldfront -d /var/lib/coldfront -s /sbin/nologin \
-    -c "ColdFront tiered storage" coldfront
-exit 0
 
 %files
 %license LICENSE.md
