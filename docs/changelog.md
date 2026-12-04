@@ -130,6 +130,8 @@ this project adheres to
   any `extra_float_digits`.
 - A cross-tier move whose condition or new value spells out an interval runs
   under `IntervalStyle = sql_standard`.
+- A `MERGE` into a tiered view checks the cutoff on the partition column when
+  its `INSERT` action writes an `ARRAY[...]` before that column.
 
 ## [1.0.0-beta4] - 2026-11-17
 

@@ -5463,15 +5463,22 @@ find_toplevel_keyword(const char *p, const char *kw)
 }
 
 /* The end of the list element starting at `p`: its top-level comma, or the
- * parenthesis that closes the list. */
+ * parenthesis that closes the list. A comma inside an ARRAY[...] or a
+ * subscript belongs to the element. */
 static const char *
 list_element_end(const char *p)
 {
+    int brackets = 0;
+
     for (; *p; p++)
     {
         if (*p == '\'' || *p == '"' || *p == '(')
             p = skip_quoted_or_parens(p) - 1;
-        else if (*p == ',' || *p == ')')
+        else if (*p == '[')
+            brackets++;
+        else if (*p == ']')
+            brackets--;
+        else if (brackets == 0 && (*p == ',' || *p == ')'))
             return p;
     }
     return p;

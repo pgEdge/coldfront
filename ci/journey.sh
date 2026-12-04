@@ -1872,6 +1872,19 @@ EOSQL
     q "$HOST" "UPDATE public.tcarr SET ts = $m4 + interval '8 days' WHERE id = 11;" >/dev/null
     assert_eq "TC-243: moved back to the cold tier, it keeps them" "$want|0" \
         "$(q "$HOST" "SELECT $cols, (SELECT count(*) FROM public._tcarr WHERE id = 11) FROM public.tcarr WHERE id = 11;")"
+    # TC-293: a MERGE's INSERT action guards the partition column's value with an
+    # ARRAY[...], or a '{...}' literal that becomes one, ahead of it. PostgreSQL
+    # 17 is the first to run a MERGE on a view.
+    if [ "$(q "$HOST" "SHOW server_version_num;")" -ge 170000 ]; then
+        local cut; cut=$(q "$HOST" "SELECT cutoff_time FROM coldfront.archive_watermark WHERE table_name = 'tcarr';")
+        q "$HOST" "MERGE INTO public.tcarr t USING (VALUES (16)) s(id) ON t.id = s.id AND t.ts < '$cut' WHEN NOT MATCHED THEN INSERT (id, tags, stamps, ts) VALUES (s.id, ARRAY['x', 'y'], '{2026-01-01,2026-01-02,2026-01-03}', $m4 + interval '13 days');" >/dev/null
+        q "$HOST" "MERGE INTO public.tcarr t USING (VALUES (17)) s(id) ON t.id = s.id AND t.ts >= '$cut' WHEN NOT MATCHED THEN INSERT (id, tags, ts) VALUES (s.id, ARRAY['x', 'y'], $hot + interval '13 days');" >/dev/null
+        assert_eq "TC-293: a cold and a hot MERGE insert with an ARRAY[...] ahead of the partition column" \
+            "$(printf '%s\n%s' '16|{x,y}|0' '17|{x,y}|1')" \
+            "$(q "$HOST" "SELECT id, tags, (SELECT count(*) FROM public._tcarr h WHERE h.id = v.id) FROM public.tcarr v WHERE id IN (16, 17) ORDER BY id;")"
+        assert_err "TC-293: the cold MERGE still refuses a row at or after the cutoff" "cold tier" \
+            "$(q_may "$HOST" "MERGE INTO public.tcarr t USING (VALUES (18)) s(id) ON t.id = s.id AND t.ts < '$cut' WHEN NOT MATCHED THEN INSERT (id, stamps, ts) VALUES (s.id, '{2026-01-01,2026-01-02,2026-01-03}', $hot + interval '13 days');")"
+    fi
     # TC-244: the read operators the docs name, on both tiers.
     assert_eq "TC-244: = ANY finds an element" "1,4,11" \
         "$(q "$HOST" "SELECT string_agg(id::text, ',' ORDER BY id) FROM public.tcarr WHERE 'with,comma' = ANY(tags);")"
