@@ -2465,12 +2465,13 @@ find_dml_prefix(const char *orig_sql, const char *search_unqual,
     return NULL; /* unreachable */
 }
 
-/* A GUC nest level under ISO dates and PostgreSQL's verbose intervals, so text
- * rendered inside it reads as the same value in DuckDB and in another session
- * whatever this session's DateStyle and IntervalStyle. DuckDB v1.5.4 reads the
- * verbose style whatever the signs of an interval's fields, and refuses the
- * '+' the postgres style puts before a positive field that follows a negative
- * one (pg_regress cold_render_canonical). The caller closes the level with
+/* A GUC nest level under ISO dates, PostgreSQL's verbose intervals and floats
+ * at full precision, so text rendered inside it reads as the same value in
+ * DuckDB and in another session whatever this session's DateStyle,
+ * IntervalStyle and extra_float_digits. DuckDB v1.5.4 reads the verbose style
+ * whatever the signs of an interval's fields, and refuses the '+' the postgres
+ * style puts before a positive field that follows a negative one (pg_regress
+ * cold_render_canonical). The caller closes the level with
  * AtEOXact_GUC(true, nest). */
 static int
 iso_style_nest(void)
@@ -2481,6 +2482,8 @@ iso_style_nest(void)
                              GUC_ACTION_SAVE, true, 0, false);
     (void) set_config_option("IntervalStyle", "postgres_verbose", PGC_USERSET,
                              PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+    (void) set_config_option("extra_float_digits", "3", PGC_USERSET, PGC_S_SESSION,
+                             GUC_ACTION_SAVE, true, 0, false);
     return nest;
 }
 
@@ -2661,7 +2664,7 @@ build_cold_dml(DeparseResult *dr, TieredViewInfo *info, Query *query)
  * The string reaches duckdb.raw_query (emit_cold / emit_dual), so a value
  * renders as a DuckDB literal: bytea -> from_hex(%P$L) / encode($K,'hex');
  * real[] (a vector column's view type) -> CAST(%P$L AS FLOAT[]) /
- * translate($K::text,'{}','[]'); any other array -> %P$s /
+ * translate(coldfront._canonical_text($K),'{}','[]'); any other array -> %P$s /
  * coldfront._render_cold_param($K); else %P$L /
  * coldfront._canonical_text($K), a text every reader takes as the same value
  * whatever the caller's DateStyle, IntervalStyle and extra_float_digits. With
@@ -2726,8 +2729,8 @@ cold_sql_arg(const char *cold_dml, ColdParamSet *ps, bool for_pg)
                         /* A vector column reaches this path as real[], the type the
                          * view exposes. PG spells that {1,2,3} and DuckDB's list
                          * cast takes [1,2,3], so translate rewrites the delimiters
-                         * and the template supplies the cast. */
-                        appendStringInfo(&args, ", translate($%d::text,'{}','[]')", id);
+                         * of the canonical text and the template supplies the cast. */
+                        appendStringInfo(&args, ", translate(coldfront._canonical_text($%d),'{}','[]')", id);
                     else if (!for_pg && type_is_array(t))
                         /* Any other array: coldfront._render_cold_param checks its
                          * shape and renders the DuckDB list an array column's value
@@ -3116,16 +3119,14 @@ cf_cold_const_mutator(Node *node, void *ctx)
 /* The cold half of a write as DuckDB runs it: the statement with the read rewrite
  * and its refusals, which its condition and a decoupled INSERT's source need as a
  * read DuckDB runs does, and its bytea and array constants as DuckDB reads them.
- * A real[] constant's text is written here, under extra_float_digits = 3, so it
- * holds every digit of its values whatever the session's setting. */
+ * A real[] constant's text is written here, under iso_style_nest, so it holds
+ * every digit of its values whatever the session's extra_float_digits. */
 static Query *
 cf_cold_query(Query *query)
 {
     JsonBuilderCtx jc = { false, false };
-    int            nest = NewGUCNestLevel();
+    int            nest = iso_style_nest();
 
-    (void) set_config_option("extra_float_digits", "3", PGC_USERSET, PGC_S_SESSION,
-                             GUC_ACTION_SAVE, true, 0, false);
     query = (Query *) cf_cold_const_mutator(
         cf_json_builder_mutator((Node *) copyObject(query), &jc), NULL);
     AtEOXact_GUC(true, nest);
@@ -5310,6 +5311,7 @@ cf_emit_cross_tier_move_path(Query *query, RangeTblEntry *rte,
     const char    *ns;
     Query         *cold;
     StringInfoData buf;
+    int            nest;
 
     cf_reject_unsupported_move(query, rte, info, ps, pc_tle, vname);
 
@@ -5320,7 +5322,10 @@ cf_emit_cross_tier_move_path(Query *query, RangeTblEntry *rte,
     if (query->resultRelation != 1)
         reject_partition_col_update(info, vname);
 
+    /* PostgreSQL parses these texts again, so they are written under
+     * iso_style_nest. */
     dpcontext  = deparse_context_for(get_rel_name(rte->relid), rte->relid);
+    nest       = iso_style_nest();
     e_text     = deparse_expression((Node *) pc_tle->expr, dpcontext, false, false);
     where_text = (query->jointree && query->jointree->quals)
                  ? deparse_expression((Node *) query->jointree->quals, dpcontext, false, false)
@@ -5330,6 +5335,7 @@ cf_emit_cross_tier_move_path(Query *query, RangeTblEntry *rte,
     cold_where = (cold->jointree && cold->jointree->quals)
                  ? deparse_expression((Node *) cold->jointree->quals, dpcontext, false, false)
                  : pstrdup("true");
+    AtEOXact_GUC(true, nest);
     ns = get_namespace_name(get_rel_namespace(rte->relid));
 
     initStringInfo(&buf);
@@ -7275,6 +7281,11 @@ cf_handle_copy(CfUtilityCtx *u, CopyStmt *stmt)
         more = NextCopyFrom(cstate, econtext, values, nulls);
         if (more)
         {
+            /* The reader takes the row under the session's settings, and the
+             * INSERT parses its literals again, so they are written under
+             * iso_style_nest. */
+            int nest = iso_style_nest();
+
             appendStringInfoString(&sql, n ? ", (" : "(");
             for (c = 0; c < ncols; c++)
             {
@@ -7287,6 +7298,7 @@ cf_handle_copy(CfUtilityCtx *u, CopyStmt *stmt)
                         OutputFunctionCall(&outfn[c], values[attnum[c] - 1])));
             }
             appendStringInfoChar(&sql, ')');
+            AtEOXact_GUC(true, nest);
             n++;
             processed++;
         }

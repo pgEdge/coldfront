@@ -1248,6 +1248,12 @@ $$;
 -- raw_query runs; hot→cold rows are serialised from a heap cursor. DELETE is by
 -- the OLD primary key; old/new keys differ (the partition column changed) so it
 -- never hits a just-inserted row.
+--
+-- pg_duckdb deparses a read of the cold rows, constants included, under the
+-- session's settings, so the two reads run under the ones deparse_flat writes
+-- for DuckDB: ISO dates, verbose intervals and floats at full precision. The
+-- statements PostgreSQL runs on the caller's expressions come before and after
+-- them, under the caller's settings, which v_caller holds.
 CREATE FUNCTION coldfront._cross_tier_move(
     p_view_schema text, p_view_name text, p_where text, p_newpc text, p_cold_where text
 ) RETURNS void
@@ -1282,6 +1288,8 @@ DECLARE
     v_targets     timestamptz[];
     v_hot_targets timestamptz[];
     v_uncovered   bigint;
+    v_caller      text[] := ARRAY[current_setting('DateStyle'), current_setting('IntervalStyle'),
+                                  current_setting('extra_float_digits')];
 BEGIN
     -- The hook rewrite that reaches here is a bare SELECT, which PG's read-only
     -- check passes, and the heap legs below run before the cold write's own
@@ -1363,11 +1371,13 @@ BEGIN
     -- read), then check coverage against pg_inherits leaf bounds (split_part on the
     -- single-key FOR VALUES FROM ('lo') TO ('hi') rendering; no regex).
     EXECUTE format(
-        'SELECT array_agg(DISTINCT (%2$s)::timestamptz) FROM ( %1$s ) s WHERE (%3$s) AND (%2$s) >= %4$s',
-        v_inner, p_newpc, p_cold_where, v_cut_lit) INTO v_targets;
-    EXECUTE format(
         'SELECT array_agg(DISTINCT (%6$s)::timestamptz) FROM %1$I.%2$I WHERE (%5$s) AND %3$s >= %4$s AND (%6$s) >= %4$s',
         v_hot_schema, v_hot_relname, v_pc, v_cut_lit, p_where, p_newpc) INTO v_hot_targets;
+    PERFORM set_config('DateStyle', 'ISO, YMD', true), set_config('IntervalStyle', 'postgres_verbose', true),
+            set_config('extra_float_digits', '3', true);
+    EXECUTE format(
+        'SELECT array_agg(DISTINCT (%2$s)::timestamptz) FROM ( %1$s ) s WHERE (%3$s) AND (%2$s) >= %4$s',
+        v_inner, p_newpc, p_cold_where, v_cut_lit) INTO v_targets;
     v_targets := COALESCE(v_targets, '{}'::timestamptz[]) || COALESCE(v_hot_targets, '{}'::timestamptz[]);
     IF array_length(v_targets, 1) > 0 THEN
         SELECT count(*) INTO v_uncovered
@@ -1422,6 +1432,8 @@ BEGIN
         END IF;
     END LOOP;
     CLOSE cur;
+    PERFORM set_config('DateStyle', v_caller[1], true), set_config('IntervalStyle', v_caller[2], true),
+            set_config('extra_float_digits', v_caller[3], true);
 
     -- hot→cold: remove the crossing rows from the heap and capture them for the
     -- Iceberg insert in ONE atomic DELETE ... RETURNING, so there is no

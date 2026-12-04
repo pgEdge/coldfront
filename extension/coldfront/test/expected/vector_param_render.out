@@ -29,10 +29,10 @@ VALUES ('public', 'chunks', '2026-03-01'::timestamptz);
 PREPARE cold_vec(real[]) AS
   UPDATE public.chunks SET embedding = $1 WHERE ts < '2026-03-01';
 EXPLAIN (COSTS OFF, VERBOSE) EXECUTE cold_vec('{1,2,3}'::real[]);
-                                                                                                                      QUERY PLAN                                                                                                                       
--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                           QUERY PLAN                                                                                                                           
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Result
-   Output: _exec_iceberg_with_claim('ice.default.chunks'::text, format('UPDATE ice.default.chunks SET embedding = CAST(%1$L AS FLOAT[])   WHERE (ts < ''2026-03-01 00:00:00+00''::timestamptz)'::text, translate(($1)::text, '{}'::text, '[]'::text)))
+   Output: _exec_iceberg_with_claim('ice.default.chunks'::text, format('UPDATE ice.default.chunks SET embedding = CAST(%1$L AS FLOAT[])   WHERE (ts < ''2026-03-01 00:00:00+00''::timestamptz)'::text, translate(_canonical_text($1), '{}'::text, '[]'::text)))
 (2 rows)
 
 -- Cleanup: this suite shares one database. Unregister first, since DROP on a

@@ -1834,6 +1834,15 @@ EOSQL
     q "$HOST" "UPDATE public.tcarr SET nums = '{7,NULL}' WHERE id = 10 AND $cold;" >/dev/null
     assert_eq "TC-242: so does one bounded to the cold tier" '{7,NULL}' \
         "$(q "$HOST" "SELECT nums FROM public.tcarr WHERE id = 10;")"
+    # A float keeps every digit under extra_float_digits = 0: as a constant, as a
+    # bound real[] parameter and in a COPY row.
+    local fl; fl=$(q "$HOST" "SELECT '{0.12345678901234566}'::float8[], '{0.123456789}'::real[];")
+    q "$HOST" "SET extra_float_digits = 0; UPDATE public.tcarr SET dbl = '{0.12345678901234566}' WHERE id = 10 AND $cold;" >/dev/null
+    q "$HOST" "SET extra_float_digits = 0; PREPARE tcarr_setr(real[]) AS UPDATE public.tcarr SET reals = \$1 WHERE id = 10 AND $cold; EXECUTE tcarr_setr('{0.123456789}');" >/dev/null
+    printf '15,%s,"{0.12345678901234566}","{0.123456789}"\n' "$(q "$HOST" "SELECT ($m4 + interval '12 days')::text;")" |
+        docker exec -i -e PGUSER="$CF_DBUSER" -e PGDATABASE="$CF_DBNAME" -e PGOPTIONS='-c extra_float_digits=0' "$HOST" "$CF_PSQL" -tA -c "COPY public.tcarr (id, ts, dbl, reals) FROM STDIN WITH (FORMAT csv);" >/dev/null
+    assert_eq "TC-242: a float constant, a bound real[] parameter and COPY keep every digit under extra_float_digits = 0" \
+        "$fl"$'\n'"$fl" "$(q "$HOST" "SELECT dbl, reals FROM public.tcarr WHERE id IN (10, 15) ORDER BY id;")"
     # TC-243: a cross-tier move each way finds its rows by the constants of its
     # condition as PostgreSQL compares them, and keeps the arrays.
     q "$HOST" "UPDATE public.tcarr SET ts = $hot + interval '6 days' WHERE tags = '{a,\"b c\"}' AND id = 12;" >/dev/null
@@ -1842,6 +1851,21 @@ EOSQL
     q "$HOST" "UPDATE public.tcarr SET ts = $m4 + interval '10 days' WHERE nums = '{1,2}' AND id = 12;" >/dev/null
     assert_eq "TC-243: and a move back to the cold tier does too" "0|1" \
         "$(q "$HOST" "SELECT (SELECT count(*) FROM public._tcarr WHERE id = 12) || '|' || count(*) FROM public.tcarr WHERE id = 12;")"
+    # So it does under the session's own settings: the float constant finds its
+    # row, and the move's intervals read under IntervalStyle sql_standard.
+    local styles="SET extra_float_digits = 0; SET IntervalStyle = sql_standard; SET DateStyle = 'SQL, DMY';"
+    q "$HOST" "$styles UPDATE public.tcarr SET ts = $hot + interval '7 days' WHERE dbl = '{0.12345678901234566}' AND id = 15;" >/dev/null
+    assert_eq "TC-243: a move finds its row by a float constant under the session's own styles" "1" \
+        "$(q "$HOST" "SELECT count(*) FROM public._tcarr WHERE id = 15;")"
+    q "$HOST" "$styles UPDATE public.tcarr SET ts = $m4 + interval '12 days' WHERE reals = '{0.123456789}' AND id = 15;" >/dev/null
+    assert_eq "TC-243: and so does a move back" "0|1" \
+        "$(q "$HOST" "SELECT (SELECT count(*) FROM public._tcarr WHERE id = 15) || '|' || count(*) FROM public.tcarr WHERE id = 15;")"
+    # The hot rows are matched under the session's own settings, as the same
+    # UPDATE outside a move matches them: here dbl::text has 15 digits.
+    q "$HOST" "INSERT INTO public.tcarr (id, ts, dbl) VALUES (14, $hot + interval '11 days', '{0.12345678901234566}');" >/dev/null
+    q "$HOST" "SET extra_float_digits = 0; UPDATE public.tcarr SET ts = $m4 + interval '14 days' WHERE dbl::text = '{0.123456789012346}' AND id = 14;" >/dev/null
+    assert_eq "TC-243: a move matches the hot rows under the session's extra_float_digits" "0|1" \
+        "$(q "$HOST" "SELECT (SELECT count(*) FROM public._tcarr WHERE id = 14) || '|' || count(*) FROM public.tcarr WHERE id = 14;")"
     q "$HOST" "UPDATE public.tcarr SET ts = $hot + interval '5 days' WHERE blob = '\\xdeadbeef' AND id = 11;" >/dev/null
     assert_eq "TC-243: a row moved to the hot tier keeps its arrays" "$want|1" \
         "$(q "$HOST" "SELECT $cols, (SELECT count(*) FROM public._tcarr WHERE id = 11) FROM public.tcarr WHERE id = 11;")"

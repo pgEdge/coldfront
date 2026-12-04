@@ -463,10 +463,11 @@ keeps `RETURNING`, a cold one is the anchor `UPDATE` that runs the DuckDB
 write. When a statement gives the view no alias, the deparser qualifies its
 columns by the view's name, so the retargeted relation takes that name as its
 alias; an `UPDATE … FROM`, a `DELETE … USING` and a correlated sub-select
-are handled the same way. The hook deparses the statement under ISO dates and
+are handled the same way. The hook deparses the statement under ISO dates,
 PostgreSQL's verbose interval style, the one interval spelling DuckDB reads
-whatever the signs of an interval's fields, so a literal reads the same in
-DuckDB whatever the session's `DateStyle` and `IntervalStyle`.
+whatever the signs of an interval's fields, and floats at full precision, so a
+literal reads the same in DuckDB whatever the session's `DateStyle`,
+`IntervalStyle` and `extra_float_digits`.
 
 `COPY <view> FROM` takes the same path. The utility hook reads the rows with
 PostgreSQL's `COPY` reader (`BeginCopyFrom`, `NextCopyFrom`), collects
@@ -477,7 +478,8 @@ the one an application would write and the same rewrite handles it, for a
 decoupled view too. `OVERRIDING SYSTEM VALUE` gives the `INSERT` the rule
 `COPY` has for a `GENERATED ALWAYS` identity column: a supplied value is kept.
 `WHERE` and the options that act after a row is read (`FREEZE`, `ON_ERROR`,
-`REJECT_LIMIT`, `DEFAULT`) are refused.
+`REJECT_LIMIT`, `DEFAULT`) are refused. The hook writes each literal under the
+settings above.
 
 A watermark-split `INSERT` cannot use `RETURNING` - see Cold `RETURNING` under
 [Tiered-Specific Limitations](#tiered-specific-limitations).

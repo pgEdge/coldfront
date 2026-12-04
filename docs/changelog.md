@@ -126,6 +126,10 @@ this project adheres to
 - A cold write and a `COPY` into a decoupled view accept arrays written as
   brace literals, such as `'{a,b}'`.
 - A `bytea` constant in a cold write stores its bytes.
+- A `real` or `double precision` value in a cold write keeps every digit under
+  any `extra_float_digits`.
+- A cross-tier move whose condition or new value spells out an interval runs
+  under `IntervalStyle = sql_standard`.
 
 ## [1.0.0-beta4] - 2026-11-17
 
