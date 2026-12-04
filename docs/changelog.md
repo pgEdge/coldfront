@@ -132,6 +132,7 @@ this project adheres to
   under `IntervalStyle = sql_standard`.
 - A `MERGE` into a tiered view checks the cutoff on the partition column when
   its `INSERT` action writes an `ARRAY[...]` before that column.
+- A `numeric` constant in a cold write keeps every digit.
 
 ## [1.0.0-beta4] - 2026-11-17
 

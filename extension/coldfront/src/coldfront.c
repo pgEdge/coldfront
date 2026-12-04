@@ -3044,6 +3044,15 @@ cf_refuse_unrendered_jsonb(Query *query)
  * the byte 01 and the characters 02ff. The constant goes as text with every
  * byte escaped, '\x01\x02\xFF', cast to bytea.
  *
+ * PostgreSQL spells a numeric constant with no typmod '-1.23456'::numeric when
+ * it is negative or has no decimal point, and DuckDB v1.5.4 reads numeric with
+ * no typmod as DECIMAL(18,3): it rounds the value to three places, and refuses
+ * one of 16 digits or more before the point. The constant takes the narrowest
+ * typmod that holds its digits, numeric(P,S), the type DuckDB gives the same
+ * literal written bare, so an ARRAY[...], COALESCE or VALUES that mixes it with
+ * other decimals keeps every scale. A value of more than 38 digits, DuckDB's
+ * widest decimal, a NaN or an infinity stays as it is.
+ *
  * PostgreSQL spells an array constant {1,2,3}, and DuckDB's cast from text to a
  * list takes [1,2,3]. A real[] constant, the type a vector column's view
  * exposes, goes as its text between brackets, cast back to real[]: one literal a
@@ -3088,6 +3097,20 @@ cf_cold_const_mutator(Node *node, void *ctx)
         return coerce_to_target_type(NULL, cf_text_const(s.data), TEXTOID, BYTEAOID, -1,
                                      COERCION_EXPLICIT, COERCE_EXPLICIT_CAST, -1);
     }
+    if (c->consttype == NUMERICOID && c->consttypmod < 0)
+    {
+        char *digits = OidOutputFunctionCall(F_NUMERIC_OUT, c->constvalue);
+        char *dot;
+        int   scale, precision;
+
+        digits += (*digits == '-');
+        dot = strchr(digits, '.');
+        scale = dot ? (int) strlen(dot + 1) : 0;
+        precision = (int) strlen(digits) - (dot != NULL) - (strncmp(digits, "0.", 2) == 0);
+        if (isdigit((unsigned char) *digits) && precision <= 38)
+            c->consttypmod = ((precision << 16) | scale) + VARHDRSZ;
+        return node;
+    }
     if (!type_is_array(c->consttype))
         return node;
     arr = DatumGetArrayTypeP(c->constvalue);
@@ -3118,9 +3141,9 @@ cf_cold_const_mutator(Node *node, void *ctx)
 
 /* The cold half of a write as DuckDB runs it: the statement with the read rewrite
  * and its refusals, which its condition and a decoupled INSERT's source need as a
- * read DuckDB runs does, and its bytea and array constants as DuckDB reads them.
- * A real[] constant's text is written here, under iso_style_nest, so it holds
- * every digit of its values whatever the session's extra_float_digits. */
+ * read DuckDB runs does, and its bytea, numeric and array constants as DuckDB
+ * reads them. A real[] constant's text is written here, under iso_style_nest, so
+ * it holds every digit of its values whatever the session's extra_float_digits. */
 static Query *
 cf_cold_query(Query *query)
 {
