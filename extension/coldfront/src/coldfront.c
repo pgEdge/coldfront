@@ -3036,6 +3036,16 @@ cf_refuse_unrendered_jsonb(Query *query)
         }
 }
 
+static void
+cf_refuse_wide_numeric_array(int digits)
+{
+    ereport(ERROR,
+            (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+             errmsg("a numeric array constant needs %d digits, more than the 38 DuckDB holds", digits),
+             errdetail("DuckDB gives the elements of an array one decimal type, so it would round "
+                       "an element.")));
+}
+
 /*
  * A constant of a cold write whose PostgreSQL text DuckDB does not read, in a
  * form DuckDB reads.
@@ -3048,10 +3058,13 @@ cf_refuse_unrendered_jsonb(Query *query)
  * it is negative or has no decimal point, and DuckDB v1.5.4 reads numeric with
  * no typmod as DECIMAL(18,3): it rounds the value to three places, and refuses
  * one of 16 digits or more before the point. The constant takes the narrowest
- * typmod that holds its digits, numeric(P,S), the type DuckDB gives the same
- * literal written bare, so an ARRAY[...], COALESCE or VALUES that mixes it with
- * other decimals keeps every scale. A value of more than 38 digits, DuckDB's
- * widest decimal, a NaN or an infinity stays as it is.
+ * typmod that holds its digits, numeric(P,S), with no digit counted for a 0
+ * before the point, so an ARRAY[...], COALESCE or VALUES that mixes it with
+ * other decimals keeps every scale. A 0 or a NULL takes numeric(1,1), which
+ * claims no digit before the point. DuckDB counts the 0 before the point of a
+ * bare literal, so it reads one of 38 decimal places as a double; such a value
+ * goes as its text cast to numeric(38,38). A value of more than 38 digits,
+ * DuckDB's widest decimal, a NaN or an infinity stays as it is.
  *
  * PostgreSQL spells an array constant {1,2,3}, and DuckDB's cast from text to a
  * list takes [1,2,3]. A real[] constant, the type a vector column's view
@@ -3062,10 +3075,15 @@ cf_refuse_unrendered_jsonb(Query *query)
  * No other array's text is exact between brackets, because PostgreSQL leaves a
  * ] inside an element unquoted. Any other array becomes the ARRAY[...] of its
  * elements, each a constant of the element type that this function rewrites in
- * turn.
+ * turn. DuckDB gives the elements of an ARRAY[...] one type, and a decimal type
+ * holds at most 38 digits, so a numeric ARRAY[...], written so or built here,
+ * whose constants need more digits before and after the point together is
+ * refused rather than rounded.
  *
  * An array the cold tier does not hold, of more than one dimension or not
  * numbered from 1, stays as it is, and DuckDB refuses its text.
+ *
+ * ctx is the ARRAY[...] whose elements this call rewrites, or NULL.
  */
 static Node *
 cf_cold_const_mutator(Node *node, void *ctx)
@@ -3084,7 +3102,26 @@ cf_cold_const_mutator(Node *node, void *ctx)
         return NULL;
     if (IsA(node, Query))
         return (Node *) query_tree_mutator((Query *) node, cf_cold_const_mutator, ctx, 0);
-    if (!IsA(node, Const) || c->constisnull)
+    if (IsA(node, ArrayExpr) && ((ArrayExpr *) node)->element_typeid == NUMERICOID)
+    {
+        int       whole = 0, scale = 0;
+        ListCell *lc;
+
+        ae = (ArrayExpr *) expression_tree_mutator(node, cf_cold_const_mutator, node);
+        foreach(lc, ae->elements)
+        {
+            int32 typmod = exprTypmod(lfirst(lc)) - VARHDRSZ;
+
+            if (typmod < 0)
+                continue;
+            whole = Max(whole, (typmod >> 16) - (typmod & 0xffff));
+            scale = Max(scale, typmod & 0xffff);
+        }
+        if (whole + scale > 38)
+            cf_refuse_wide_numeric_array(whole + scale);
+        return (Node *) ae;
+    }
+    if (!IsA(node, Const) || (c->constisnull && c->consttype != NUMERICOID))
         return expression_tree_mutator(node, cf_cold_const_mutator, ctx);
     if (c->consttype == BYTEAOID)
     {
@@ -3099,17 +3136,31 @@ cf_cold_const_mutator(Node *node, void *ctx)
     }
     if (c->consttype == NUMERICOID && c->consttypmod < 0)
     {
-        char *digits = OidOutputFunctionCall(F_NUMERIC_OUT, c->constvalue);
-        char *dot;
-        int   scale, precision;
+        const char *txt = c->constisnull ? "0" : OidOutputFunctionCall(F_NUMERIC_OUT, c->constvalue);
+        const char *digits = txt + (*txt == '-');
+        const char *dot = strchr(digits, '.');
+        int         scale = dot ? (int) strlen(dot + 1) : 0;
+        int         whole = *digits == '0' ? 0 : dot ? (int) (dot - digits) : (int) strlen(digits);
 
-        digits += (*digits == '-');
-        dot = strchr(digits, '.');
-        scale = dot ? (int) strlen(dot + 1) : 0;
-        precision = (int) strlen(digits) - (dot != NULL) - (strncmp(digits, "0.", 2) == 0);
-        if (isdigit((unsigned char) *digits) && precision <= 38)
-            c->consttypmod = ((precision << 16) | scale) + VARHDRSZ;
-        return node;
+        if (whole + scale == 0)
+            scale = 1;
+        if (!isdigit((unsigned char) *digits))
+            return node;
+        if (whole + scale > 38 && ctx != NULL)
+            cf_refuse_wide_numeric_array(whole + scale);
+        if (whole + scale > 38)
+            return node;
+        c->consttypmod = (((whole + scale) << 16) | scale) + VARHDRSZ;
+        if (scale < 38)
+            return node;
+        /* The inner cast is implicit, so it deparses as nothing and DuckDB sees
+         * the text cast to numeric(38,38) alone. */
+        return coerce_to_target_type(NULL,
+                                     coerce_to_target_type(NULL, cf_text_const(txt), TEXTOID,
+                                                           NUMERICOID, -1, COERCION_EXPLICIT,
+                                                           COERCE_IMPLICIT_CAST, -1),
+                                     NUMERICOID, NUMERICOID, c->consttypmod,
+                                     COERCION_EXPLICIT, COERCE_EXPLICIT_CAST, -1);
     }
     if (!type_is_array(c->consttype))
         return node;
@@ -3136,7 +3187,7 @@ cf_cold_const_mutator(Node *node, void *ctx)
         ae->elements = lappend(ae->elements,
                                makeConst(ARR_ELEMTYPE(arr), c->consttypmod, c->constcollid,
                                          len, vals[i], nulls[i], byval));
-    return expression_tree_mutator((Node *) ae, cf_cold_const_mutator, ctx);
+    return cf_cold_const_mutator((Node *) ae, ctx);
 }
 
 /* The cold half of a write as DuckDB runs it: the statement with the read rewrite

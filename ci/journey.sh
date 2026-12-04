@@ -2040,7 +2040,7 @@ EOSQL
     # TC-294: a numeric constant of a cold write is PostgreSQL's value. DuckDB
     # v1.5.4 reads numeric with no typmod as DECIMAL(18,3), the type PostgreSQL
     # spells for a negative constant and for one with no decimal point.
-    q "$HOST" "SELECT coldfront.create_iceberg_table('public','tcnum_dec','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"n\",\"type\":\"numeric(20,5)\"},{\"name\":\"big\",\"type\":\"numeric(38,0)\"},{\"name\":\"ns\",\"type\":\"numeric(20,5)[]\"}]'::jsonb);" >/dev/null
+    q "$HOST" "SELECT coldfront.create_iceberg_table('public','tcnum_dec','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"n\",\"type\":\"numeric(20,5)\"},{\"name\":\"big\",\"type\":\"numeric(38,0)\"},{\"name\":\"ns\",\"type\":\"numeric(20,5)[]\"},{\"name\":\"hs\",\"type\":\"numeric(38,30)[]\"},{\"name\":\"h38\",\"type\":\"numeric(38,38)\"},{\"name\":\"h38s\",\"type\":\"numeric(38,38)[]\"}]'::jsonb);" >/dev/null
     q "$HOST" "INSERT INTO public.tcnum_dec VALUES (1, -1.23456, 100000000000000000000, ARRAY[-1.23456, NULL]), (2, -0.00001, -12345678901234567890123456789012345678, '{-1.23456}');" >/dev/null
     assert_eq "TC-294: a negative, a wide and an integer numeric constant store PostgreSQL's values" \
         "$(q "$HOST" "SELECT -1.23456::numeric(20,5), 100000000000000000000::numeric(38,0), ARRAY[-1.23456, NULL]::numeric(20,5)[] UNION ALL SELECT -0.00001, -12345678901234567890123456789012345678, '{-1.23456}';")" \
@@ -2055,6 +2055,25 @@ EOSQL
     assert_eq "TC-294: constants of different scales in one array or COALESCE keep every digit" \
         "$(q "$HOST" "SELECT -0.00001::numeric(20,5), '{1.5,-2.25}'::numeric(20,5)[];")" \
         "$(q "$HOST" "SELECT (SELECT n FROM public.tcnum_dec WHERE id = 2), (SELECT ns FROM public.tcnum_dec WHERE id = 3);")"
+    # A NULL or a 0 claims no digit before the point, so the value beside it keeps
+    # its 30 or 38 places; a value of 38 places, which DuckDB reads written bare as
+    # a double, keeps all of them. pg_duckdb reads such a value back to PostgreSQL
+    # as other text, so it is compared in DuckDB.
+    q "$HOST" "INSERT INTO public.tcnum_dec (id, hs, h38, h38s) VALUES (4, '{0.123456789012345678901234567890,NULL}', 0.12345678901234567890123456789012345678, '{0.12345678901234567890123456789012345678,0}');" >/dev/null
+    assert_eq "TC-294: a NULL beside a value of 30 decimal places keeps every digit" \
+        "$(q "$HOST" "SELECT '{0.123456789012345678901234567890,NULL}'::numeric(38,30)[];")" \
+        "$(q "$HOST" "SELECT hs FROM public.tcnum_dec WHERE id = 4;")"
+    assert_eq "TC-294: so does a value of 38 decimal places, alone and beside a 0" "t" \
+        "$(q "$HOST" "SELECT coldfront.ensure_attached(); SELECT r['ok'] FROM duckdb.query(\$\$SELECT h38 = '0.12345678901234567890123456789012345678'::DECIMAL(38,38) AND h38s = ['0.12345678901234567890123456789012345678'::DECIMAL(38,38), 0::DECIMAL(38,38)] AS ok FROM ice.public.tcnum_dec WHERE id = 4\$\$) r;" | tail -1)"
+    # DuckDB gives an array's elements one decimal type of at most 38 digits, so
+    # one whose elements need more is refused: these two would compare equal.
+    assert_err "TC-294: a numeric array that needs more than 38 digits is refused" "more than the 38 DuckDB holds" \
+        "$(q_may "$HOST" "UPDATE public.tcnum_dec SET big = 7 WHERE id = 4 AND '{0.12345678901234567890123456789012345678,1}'::numeric[] = '{0.12345678901234567890123456789012345679,1}'::numeric[];")"
+    assert_eq "TC-294: and wrote nothing" "" "$(q "$HOST" "SELECT big FROM public.tcnum_dec WHERE id = 4;")"
+    assert_err "TC-294: so is one with an element of more than 38 digits" "more than the 38 DuckDB holds" \
+        "$(q_may "$HOST" "INSERT INTO public.tcnum_dec (id, hs) VALUES (5, '{0.123456789012345678901234567890,0.000000000000000000000000000000000000000}');")"
+    assert_err "TC-294: and so is an ARRAY[...] of numeric constants that needs more" "more than the 38 DuckDB holds" \
+        "$(q_may "$HOST" "UPDATE public.tcnum_dec SET big = 7 WHERE id = 4 AND ARRAY[-0.123456789012345678901234567890, 100000000000000000000] = ARRAY[-0.123456789012345678901234567891, 100000000000000000000];")"
     q "$HOST" "PREPARE tcarr_dec_ins(text[], integer[]) AS INSERT INTO public.tcarr_dec VALUES (3, \$1, \$2, NULL); EXECUTE tcarr_dec_ins(ARRAY['a,b', NULL], '{1,2}');" >/dev/null
     assert_eq "TC-249: an INSERT with bound array parameters" '{"a,b",NULL}|{1,2}' \
         "$(q "$HOST" "SELECT tags, nums FROM public.tcarr_dec WHERE id = 3;")"

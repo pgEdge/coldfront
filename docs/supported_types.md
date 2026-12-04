@@ -393,7 +393,10 @@ of the statement in PostgreSQL. A cold `UPDATE` and a decoupled `INSERT` run
 in DuckDB, which does not read the brace literal of PostgreSQL. ColdFront
 therefore rewrites a brace literal in such a write into a form that DuckDB
 reads. A `COPY` into a decoupled view writes every array as a brace literal,
-which ColdFront rewrites the same way. A `COPY` into a tiered view is a tiered
+which ColdFront rewrites the same way. ColdFront refuses a `numeric` array
+constant, as a brace literal or `ARRAY[...]`, whose elements need more than 38
+digits together, because DuckDB would round an element to fit one decimal
+type. A `COPY` into a tiered view is a tiered
 `INSERT`, so PostgreSQL reads the brace literal.
 
 Reads through a view run in DuckDB once the table has a cold tier. The
