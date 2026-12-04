@@ -2181,21 +2181,40 @@ EOSQL
 )
     assert_eq "a decoupled INSERT stamps the nearest cluster" "0" "$(extract DEC_ASG "$DA")"
 
-    # A clustered decoupled INSERT is re-emitted over a derived table, which
-    # cannot hold an OVERRIDING clause. Its own table, so nothing else in this
-    # story depends on these rows.
+    # COPY into the view writes each batch as INSERT ... OVERRIDING SYSTEM VALUE,
+    # and a clustered decoupled INSERT is re-emitted over a derived table, which
+    # cannot hold that clause. Both writes must land with their clusters. Its own
+    # table, so nothing else in this story depends on these rows.
     out=$(q_may "$HOST" "SELECT coldfront.create_iceberg_table('public','icecopy','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"ts\",\"type\":\"timestamptz\"},{\"name\":\"embedding\",\"type\":\"vector(3)\"}]'::jsonb);")
     case "$out" in *ERROR*) fail "create_iceberg_table('public','icecopy'): $out";; esac
     q "$HOST" "INSERT INTO coldfront.vector_config (schema_name, table_name, column_name, nlist, nprobe) VALUES ('public','icecopy','embedding',2,1);" >/dev/null
     q "$HOST" "INSERT INTO coldfront.vector_centroids (schema_name, table_name, column_name, generation, centroid_id, centroid) VALUES ('public','icecopy','embedding',1,0,ARRAY[7,-8.25,9]::real[]),('public','icecopy','embedding',1,1,ARRAY[-1,-1,-1]::real[]);" >/dev/null
     q "$HOST" "UPDATE coldfront.vector_config SET generation = 1 WHERE table_name = 'icecopy';" >/dev/null
     local DC; DC=$(qf "$HOST" <<'EOSQL'
+COPY icecopy (id, ts, embedding) FROM stdin WITH (FORMAT csv);
+1,2026-01-01 10:00:00+00,"{7,-8.25,9}"
+2,2026-01-01 10:00:01+00,"{-1,-1,-1}"
+\.
 INSERT INTO icecopy (id, ts, embedding) OVERRIDING SYSTEM VALUE VALUES (3, '2026-01-01 10:00:02+00', '[-1,-1,-2]'::vector);
+SELECT 'COPY_CNT:' || count(*) FROM icecopy;
 SELECT coldfront.ensure_attached();
+SELECT 'COPY_ASG1:' || r['_cf_vec_list_embedding'] FROM iceberg_scan('ice.public.icecopy') r WHERE r['id'] = 1;
+SELECT 'COPY_ASG2:' || r['_cf_vec_list_embedding'] FROM iceberg_scan('ice.public.icecopy') r WHERE r['id'] = 2;
 SELECT 'COPY_ASG3:' || r['_cf_vec_list_embedding'] FROM iceberg_scan('ice.public.icecopy') r WHERE r['id'] = 3;
 EOSQL
 )
+    assert_eq "COPY and INSERT OVERRIDING SYSTEM VALUE load a clustered decoupled view" "3" "$(extract COPY_CNT "$DC")"
+    assert_eq "COPY assigns each row to its nearest cluster" "0/1" "$(extract COPY_ASG1 "$DC")/$(extract COPY_ASG2 "$DC")"
     assert_eq "INSERT OVERRIDING SYSTEM VALUE assigns the row to its nearest cluster" "1" "$(extract COPY_ASG3 "$DC")"
+
+    # A real[] constant is written with every digit of its values, whatever the
+    # session's extra_float_digits. psql prints the value that comes back.
+    qf "$HOST" >/dev/null 2>&1 <<'EOSQL' || true
+SET extra_float_digits = 0;
+INSERT INTO icecopy (id, ts, embedding) VALUES (4, '2026-01-01 10:00:03+00', '{0.123456789,1,1}');
+EOSQL
+    assert_eq "a '{...}' vector constant keeps every digit under extra_float_digits = 0" \
+        "$(q "$HOST" "SELECT '0.123456789'::real;")" "$(q "$HOST" "SELECT embedding[1] FROM icecopy WHERE id = 4;")"
 
     # Two vector columns on one table. Each gets its own cluster column and its own
     # assignment; only the first gets the file sort order, so only its probe prunes.
