@@ -261,7 +261,7 @@ func commitDeleteFile(t *testing.T, ctx context.Context, tbl *table.Table, dataF
 	fs, err := tbl.FS(ctx)
 	check(err)
 	path := fmt.Sprintf("%s/data/deletes-%d.parquet", tbl.Location(), len(tbl.Metadata().Snapshots()))
-	check(fs.(iceio.WriteFileIO).WriteFile(path, buf.Bytes()))
+	check(fs.(iceio.WriteFileIO).WriteFile(ctx, path, buf.Bytes()))
 	b, err := iceberg.NewDataFileBuilder(tbl.Spec(), iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile,
 		nil, nil, nil, 1, int64(buf.Len()))
 	check(err)
@@ -369,6 +369,69 @@ func TestCompaction_DropsADeleteFileTwoGroupsListOnce(t *testing.T) {
 	}
 	if !slices.Equal(rows, want) {
 		t.Errorf("%d rows after the rewrite, want %d: 1 to %d without %d", len(rows), len(want), large+4, large)
+	}
+}
+
+// PlanFiles returns a file larger than read.split.target-size as one scan task
+// per run of row groups. One file of 1,000 rows in two or more tasks and four
+// files of one row are compacted at a target that fits the large file once with
+// the small files, and at one that fits every task of it with them. The plan
+// lists each file once, and the table keeps every row.
+func TestCompaction_KeepsEveryRowOfASplitFile(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target func(large, small int64, tasks int) int64
+	}{
+		{"target fits the file once", func(large, small int64, _ int) int64 { return large + small }},
+		{"target fits every task of the file", func(large, small int64, tasks int) int64 {
+			return int64(tasks)*large + small
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, tbl, cat := localTable(t, iceberg.Properties{
+				table.ParquetRowGroupLimitKey: "100", table.ReadSplitTargetSizeKey: "4096"})
+			const rows = 1004
+			ids, lists := make([]int64, rows), make([]int32, rows)
+			for i := range ids {
+				ids[i], lists[i] = int64(i), int32(i)
+			}
+			tbl = appendRun(t, ctx, tbl, ids[:rows-4], lists[:rows-4])
+			split := planFiles(t, ctx, tbl)
+			large := split[0].File.FileSizeBytes()
+			for i := rows - 4; i < rows; i++ {
+				tbl = appendRun(t, ctx, tbl, ids[i:i+1], lists[i:i+1])
+			}
+			files := []string{split[0].File.FilePath()}
+			var small int64
+			for _, task := range planFiles(t, ctx, tbl) {
+				if task.File.FilePath() != files[0] {
+					files = append(files, task.File.FilePath())
+					small += task.File.FileSizeBytes()
+				}
+			}
+			target := tc.target(large, small, len(split))
+			if len(split) < 2 || 4*large >= 3*target {
+				t.Fatalf("setup: the large file is %d scan tasks of %d bytes at target %d, want two or more below 3/4 of it",
+					len(split), large, target)
+			}
+
+			plan, got := compact(t, ctx, cat, target)
+
+			var planned []string
+			for _, g := range plan.groups {
+				for _, task := range g.Tasks {
+					planned = append(planned, task.File.FilePath())
+				}
+			}
+			slices.Sort(planned)
+			slices.Sort(files)
+			if !slices.Equal(planned, files) {
+				t.Errorf("planned %v, want each of the five data files once", planned)
+			}
+			if !slices.Equal(got, lists) {
+				t.Errorf("%d rows after the rewrite, want %d", len(got), rows)
+			}
+		})
 	}
 }
 

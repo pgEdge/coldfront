@@ -8,6 +8,7 @@ import (
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/rest"
 	"github.com/apache/iceberg-go/table"
+	"github.com/apache/iceberg-go/table/maintenance"
 )
 
 // loadTable fetches the table's current state from the catalog. Each maintenance
@@ -66,14 +67,14 @@ func expireSnapshots(ctx context.Context, tbl *table.Table, retainLast int, olde
 // writer for the same table. dryRun reports candidates without deleting. Returns the
 // orphan-file count (found, in dry-run; deleted, otherwise).
 func deleteOrphans(ctx context.Context, tbl *table.Table, minAge time.Duration, dryRun bool) (int, error) {
-	res, err := tbl.DeleteOrphanFiles(ctx,
-		table.WithFilesOlderThan(minAge),
-		table.WithDryRun(dryRun))
+	res, err := maintenance.DeleteOrphanFiles(ctx, tbl,
+		maintenance.WithCleanupFilesOlderThan(minAge),
+		maintenance.WithCleanupDryRun(dryRun))
 	if err != nil {
 		return 0, fmt.Errorf("delete orphan files: %w", err)
 	}
 	if dryRun {
-		return len(res.OrphanFileLocations), nil
+		return len(res.OrphanFiles), nil
 	}
 	return len(res.DeletedFiles), nil
 }

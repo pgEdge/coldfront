@@ -370,15 +370,16 @@ sorted regions accumulate, and a probe reads the matching row groups in each of
 them.
 
 **Compaction merges those regions rather than appending them.** A table with
-`coldfront.sort-key` is rewritten group by group through `mergeGroup`
-(`cmd/compactor/compact.go`), which reads the group with `Scan.ReadTasks`,
-sorts it on the sort column, and writes it back with `WriteRecords`. Appending
-the files in key order, which is what the compactor did while the only
-clustered files came from a single sorted pass, preserves order only while
-their ranges are disjoint, and an incremental write's file spans the whole of
-cluster space by construction. What that would cost is a run count: a probe
-reads at least one row group per sorted run, so bounding file count without
-merging the runs bounds the wrong thing.
+`coldfront.sort-key` is rewritten group by group through iceberg-go's
+`ExecuteCompactionGroup` with a sort order on the sort column
+(`cmd/compactor/compact.go`). The executor reads the group with
+`Scan.ReadTasks`, sorts it on that column, and writes it back with
+`WriteRecords`. Appending the files in key order, which is what the compactor
+did while the only clustered files came from a single sorted pass, preserves
+order only while their ranges are disjoint, and an incremental write's file
+spans the whole of cluster space by construction. What that would cost is a run
+count: a probe reads at least one row group per sorted run, so bounding file
+count without merging the runs bounds the wrong thing.
 
 **A partition is a run boundary.** Compaction merges within a partition, never
 across, so a table partitioned by month holds at least one sorted run per
