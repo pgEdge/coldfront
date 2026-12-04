@@ -2319,6 +2319,14 @@ EOSQL
     assert_eq "a '{...}' vector constant keeps every digit under extra_float_digits = 0" \
         "$(q "$HOST" "SELECT '0.123456789'::real;")" "$(q "$HOST" "SELECT embedding[1] FROM icecopy WHERE id = 4;")"
 
+    # An UPDATE that sets the vector to a '{...}' literal stores it and assigns
+    # the row to the cluster nearest its new value: row 2 moves from 1 to 0.
+    q "$HOST" "UPDATE icecopy SET embedding = '{7,-8.25,9}' WHERE id = 2;" >/dev/null
+    assert_eq "an UPDATE to a '{...}' vector constant stores the vector" "{7,-8.25,9}" \
+        "$(q "$HOST" "SELECT embedding FROM icecopy WHERE id = 2;")"
+    assert_eq "and assigns the row to its new nearest cluster" "0" \
+        "$(q "$HOST" "SELECT coldfront.ensure_attached(); SELECT r['_cf_vec_list_embedding'] FROM iceberg_scan('ice.public.icecopy') r WHERE r['id'] = 2;" | tail -1)"
+
     # Two vector columns on one table. Each gets its own cluster column and its own
     # assignment; only the first gets the file sort order, so only its probe prunes.
     # Its own table, so nothing above depends on the second column existing.
