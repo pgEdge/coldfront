@@ -435,8 +435,9 @@ func TestCompaction_KeepsEveryRowOfASplitFile(t *testing.T) {
 	}
 }
 
-// A sorted table's groups are merged in memory, so the size planner alone picks
-// its files: a file that a delete file names stays, and so does the delete file.
+// A sorted table's partition is rewritten only when the size planner picks one
+// of its files or its files overlap, so a file that a delete file names stays,
+// and so does the delete file.
 func TestCompaction_SortedTableLeavesANamedFileToTheSizePlanner(t *testing.T) {
 	ctx, tbl, cat := localTable(t, iceberg.Properties{sortKeyProp: "list"})
 	tbl = appendRun(t, ctx, tbl, []int64{1, 2}, []int32{10, 20})
@@ -475,6 +476,39 @@ func TestReadWorkers(t *testing.T) {
 	}
 }
 
+// Two files of the target size whose key ranges overlap. The size planner
+// leaves both, and the partition is rewritten whole, band by band. Its files
+// then cover disjoint ranges, and the next plan leaves the partition alone.
+func TestCompaction_SortedTableRewritesAPartitionWhoseFilesOverlap(t *testing.T) {
+	ctx, tbl, cat := localTable(t, iceberg.Properties{sortKeyProp: "list"})
+	ids, lists := make([]int64, 400), make([]int32, 400)
+	for i := range ids {
+		ids[i], lists[i] = int64(i), int32(i%40)
+	}
+	tbl = appendRun(t, ctx, tbl, ids, lists)
+	for i := range ids {
+		ids[i] += 400
+	}
+	tbl = appendRun(t, ctx, tbl, ids, lists)
+	target := planFiles(t, ctx, tbl)[0].File.FileSizeBytes()
+
+	plan, rows := compact(t, ctx, cat, target)
+
+	if len(plan.groups) != 1 || len(plan.groups[0].Tasks) != 2 {
+		t.Errorf("groups = %v, want both files in one group", plan.groups)
+	}
+	if len(rows) != 800 {
+		t.Errorf("%d rows after the rewrite, want 800", len(rows))
+	}
+	_, again, err := planCompaction(ctx, cat, "ns", "t", target)
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if len(again.groups) != 0 {
+		t.Errorf("%d groups in the next plan, want none", len(again.groups))
+	}
+}
+
 // A plan's target is --target-size-mb when given, else the table's
 // write.target-file-size-bytes, else 512 MiB.
 func TestPlanCompaction_TargetIsTheTablesUnlessGiven(t *testing.T) {
@@ -498,5 +532,29 @@ func TestPlanCompaction_TargetIsTheTablesUnlessGiven(t *testing.T) {
 				t.Errorf("target = %d, want %d", plan.target, tc.want)
 			}
 		})
+	}
+}
+
+// A sorted partition whose files overlap and carry a position-delete file is
+// rewritten band by band with the deleted row left out, and the delete file is
+// dropped.
+func TestCompaction_SortedRewriteAppliesDeletes(t *testing.T) {
+	ctx, tbl, cat := localTable(t, iceberg.Properties{sortKeyProp: "list"})
+	ids, lists := make([]int64, 40), make([]int32, 40)
+	for i := range ids {
+		ids[i], lists[i] = int64(i), int32(i%20)
+	}
+	tbl = appendRun(t, ctx, tbl, ids[:20], lists[:20])
+	first := addedFile(t, ctx, tbl)
+	tbl = appendRun(t, ctx, tbl, ids[20:], lists[20:])
+	target := planFiles(t, ctx, tbl)[0].File.FileSizeBytes()
+	commitDeleteFile(t, ctx, tbl, first, 3)
+
+	_, rows := compact(t, ctx, cat, target)
+
+	want := slices.Delete(slices.Clone(lists), 3, 4)
+	slices.Sort(want)
+	if !slices.Equal(rows, want) {
+		t.Errorf("rows after the rewrite = %v, want %v", rows, want)
 	}
 }

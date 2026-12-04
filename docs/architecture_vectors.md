@@ -370,17 +370,25 @@ internally sorted and its own row groups prune. No existing file is touched:
 sorted regions accumulate, and a probe reads the matching row groups in each of
 them.
 
-**Compaction merges those regions rather than appending them.** A table with
-`coldfront.sort-key` is rewritten group by group through iceberg-go's
-`ExecuteCompactionGroup` with a sort order on the sort column
-(`cmd/compactor/compact.go`). The executor reads the group with
-`Scan.ReadTasks`, sorts it on that column, and writes it back with
-`WriteRecords`. Appending the files in key order, which is what the compactor
-did while the only clustered files came from a single sorted pass, preserves
-order only while their ranges are disjoint, and an incremental write's file
-spans the whole of cluster space by construction. What that would cost is a run
-count: a probe reads at least one row group per sorted run, so bounding file
-count without merging the runs bounds the wrong thing.
+**Compaction rewrites a partition in cluster order.** A table with
+`coldfront.sort-key` is rewritten one whole partition at a time
+(`cmd/compactor/compact.go`). The compactor divides the range of cluster ids
+that the files' bounds report into bands, reads each band with `Scan.ReadTasks`
+and the band as the row filter, sorts the band on the sort column, and writes
+the bands in order through one `WriteRecords` call, which cuts the files at the
+target size. The row filter skips every row group whose statistics fall outside
+the band. The resulting files cover consecutive, disjoint ranges of clusters,
+so a probe reads about one row group per probed cluster. Appending the files in
+key order preserves order only while their ranges are disjoint, and an
+incremental write's file spans the whole of cluster space by construction. What
+that would cost is a run count: a probe reads at least one row group per sorted
+run, so bounding file count without merging the runs bounds the wrong thing.
+
+The compactor rewrites a partition when the size rules select one of its files,
+or when its files' cluster ranges, added together, cover the partition's range
+twice or more. A rewritten partition has disjoint file ranges and files of the
+target size, so the next pass leaves it alone until new writes overlap it or
+add small files. Each rewrite reads and writes the whole partition.
 
 **A partition is a run boundary.** Compaction merges within a partition, never
 across, so a table partitioned by month holds at least one sorted run per
@@ -397,8 +405,9 @@ would reinstate every deleted row. Nulls sort last, so rows another engine
 appended without an assignment stay contiguous instead of appearing in every
 row group.
 
-Each group is bin-packed to the file-size target, so a merge holds one group in
-memory rather than one table.
+The bands divide the cluster range into equal parts, one for about every
+target size of the partition, so a rewrite holds about one band in memory
+rather than the partition.
 
 ## Reading: The Probe
 

@@ -99,11 +99,18 @@ requested steps, each under a bakery claim on that table:
   file it applies to. A query reads all of a table's position-delete files,
   whichever partitions the query reads, so a delete file slows every query on
   the table until a compaction removes the file. When the table property
-  `coldfront.sort-key` names a column, the compactor sorts each group on that
-  column as it rewrites the group. The compactor sorts a group in memory, so
-  the compactor does not rewrite a data file of such a table for its deleted
-  rows alone, and the data file keeps its delete files until the size rule or
-  the five-delete-file rule selects it. If the column does not exist, the
+  `coldfront.sort-key` names a column, the compactor rewrites a whole
+  partition in the order of that column. The compactor selects such a
+  partition when the size rule or the five-delete-file rule selects one of its
+  files. The compactor also selects the partition when the value ranges of its
+  files, added together, cover the range of the partition at least twice. The
+  compactor reads and sorts the partition one band of values at a time; the
+  bands divide the range into equal parts, one for about every target size of
+  the partition, so the rewrite needs memory for about one band rather than for
+  the whole partition. The rewritten files have the target size and cover
+  consecutive ranges of the column. The compactor does not rewrite such
+  a partition for its deleted rows alone, so a data file keeps its delete files
+  until a rule selects the partition. If the column does not exist, the
   compactor skips with a `NOT compacted` warning and the other steps still
   run. iceberg-go scopes each position-delete file to its own partition.
   duckdb-iceberg on DuckDB 1.5 writes no `referenced_data_file` for a delete

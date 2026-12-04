@@ -114,6 +114,12 @@ this project adheres to
   of the file. With a `--target-size-mb` above 128, such a compaction failed
   with `delete data file paths must be unique` or removed rows of the file
   without an error.
+- A compaction of a clustered vector table writes each partition in cluster
+  order, so a search reads little beyond the clusters that the search probes.
+  The compactor sorted rows only within groups of files up to the target size,
+  so every file of a table written in batches still held every cluster. A
+  search then read row groups from every file, and at a 128 MiB target a table
+  of batch files larger than about 26 MiB was not compacted at all.
 - Two nodes could both hold the bakery for one table when their clocks
   disagreed by more than a few milliseconds. One of the two commits then
   failed with HTTP 409. A bakery ticket is the node's clock. A node could

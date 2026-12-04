@@ -1,7 +1,11 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"encoding/binary"
+	"maps"
+	"slices"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -248,5 +252,106 @@ func TestRewriteSorted_RowsStayIntact(t *testing.T) {
 	}
 	if n != len(want) {
 		t.Fatalf("read %d rows, want %d", n, len(want))
+	}
+}
+
+func TestRewriteSorted_WritesTheBandsInKeyOrder(t *testing.T) {
+	// Two runs that each span every key, as batch cold writes leave a clustered
+	// table, rewritten at a target of a quarter of their size, so in four bands.
+	// The writer cuts files at the target across bands, the files cover disjoint
+	// key ranges in order, and every row keeps its payload. Row groups of ten
+	// rows let the writer measure what it has written at this scale.
+	ctx, tbl, cat := localTable(t, iceberg.Properties{sortKeyProp: "list", table.ParquetRowGroupLimitKey: "10"})
+	want := map[int64]int32{}
+	for run := range 2 {
+		var ids []int64
+		var lists []int32
+		for list := range int32(40) {
+			for i := range 10 {
+				id := int64(run*400 + int(list)*10 + i)
+				ids, lists = append(ids, id), append(lists, list)
+				want[id] = list
+			}
+		}
+		tbl = appendRun(t, ctx, tbl, ids, lists)
+	}
+	groups := groupsFor(t, ctx, tbl)
+	field, _ := tbl.Schema().FindFieldByName("list")
+	if _, err := rewrite(ctx, tbl, &planResult{groups: groups, sorted: true, sortKey: field,
+		target: (groups[0].TotalSizeBytes + 3) / 4}); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	merged, err := cat.LoadTable(ctx, catalog.ToIdentifier("ns", "t"))
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+
+	tasks, err := merged.Scan().PlanFiles(ctx)
+	if err != nil {
+		t.Fatalf("plan files: %v", err)
+	}
+	var ranges [][2]int32
+	for _, task := range tasks {
+		lower, upper := task.File.LowerBoundValues()[field.ID], task.File.UpperBoundValues()[field.ID]
+		ranges = append(ranges, [2]int32{int32(binary.LittleEndian.Uint32(lower)), int32(binary.LittleEndian.Uint32(upper))})
+	}
+	slices.SortFunc(ranges, func(a, b [2]int32) int { return cmp.Compare(a[0], b[0]) })
+	if len(ranges) < 2 {
+		t.Fatalf("file key ranges after the rewrite = %v, want the files cut at the target", ranges)
+	}
+	for i := 1; i < len(ranges); i++ {
+		if ranges[i][0] < ranges[i-1][1] {
+			t.Fatalf("file key ranges overlap: %v", ranges)
+		}
+	}
+
+	at, err := merged.Scan().ToArrowTable(ctx)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	defer at.Release()
+	got := map[int64]int32{}
+	for c := range at.Column(0).Data().Chunks() {
+		ids := at.Column(0).Data().Chunk(c).(*array.Int64)
+		lists := at.Column(1).Data().Chunk(c).(*array.Int32)
+		for i := range ids.Len() {
+			got[ids.Value(i)] = lists.Value(i)
+		}
+	}
+	if int(at.NumRows()) != len(want) || !maps.Equal(got, want) {
+		t.Fatalf("%d rows after the rewrite with %d distinct ids, want each of the %d rows once with its list",
+			at.NumRows(), len(got), len(want))
+	}
+}
+
+func TestRewriteSorted_ReadsPagesAboveTheReaderLimit(t *testing.T) {
+	// DuckDB writes a vector column's pages larger than the Parquet reader's
+	// default limits. The table here limits pages to 64 bytes, far below the
+	// pages its own files hold, and the rewrite still reads every row.
+	ctx, tbl, cat := localTable(t, iceberg.Properties{sortKeyProp: "list",
+		table.ParquetMaxCompressedPageSizeBytesKey: "64", table.ParquetMaxUncompressedPageSizeBytesKey: "64"})
+	ids, lists := make([]int64, 200), make([]int32, 200)
+	for i := range ids {
+		ids[i], lists[i] = int64(i), int32(i%20)
+	}
+	tbl = appendRun(t, ctx, tbl, ids, lists)
+
+	field, _ := tbl.Schema().FindFieldByName("list")
+	if _, err := rewrite(ctx, tbl, &planResult{groups: groupsFor(t, ctx, tbl), sorted: true, sortKey: field,
+		target: 128 << 20}); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	merged, err := cat.LoadTable(ctx, catalog.ToIdentifier("ns", "t"))
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	at, err := merged.Scan(table.WithOptions(iceberg.Properties{
+		table.ParquetMaxCompressedPageSizeBytesKey: "1048576", table.ParquetMaxUncompressedPageSizeBytesKey: "1048576"})).ToArrowTable(ctx)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	defer at.Release()
+	if at.NumRows() != 200 {
+		t.Fatalf("%d rows after the rewrite, want 200", at.NumRows())
 	}
 }

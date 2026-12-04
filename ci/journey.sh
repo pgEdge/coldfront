@@ -8782,14 +8782,13 @@ story_partitioned_cold_tables() {
     assert_eq "TC-190: deleted rows stay deleted after compaction" "5" "$(q "$HOST" "SELECT count(*) FROM public.tccomp;")"
     assert_eq "TC-190: no delete file is left" "0" "$(ice_deletes ice.public.tccomp)"
 
-    # TC-229: a file the compactor leaves alone on a sorted table. A decoupled
-    # table with a vector column is sorted on its cluster column, so the size
-    # planner alone picks its files. The table holds one file at or above 75% of
-    # the 1 MiB target and five small ones, and the DELETE removes a row from
-    # the large file. A delete file attaches to every data file of its
-    # partition, so the five small files the compactor rewrites have the large
-    # file's delete file attached, and that delete file must stay or the deleted
-    # row comes back.
+    # TC-229: a sorted table's partition is rewritten whole. A decoupled table
+    # with a vector column is sorted on its cluster column. The table holds one
+    # file at or above 75% of the 1 MiB target and five small ones, and the
+    # DELETE removes a row from the large file. A delete file attaches to every
+    # data file of its partition. The size planner picks the five small files,
+    # so the compactor rewrites the large file with them, applies the delete
+    # file, and drops it.
     q "$HOST" "SELECT coldfront.create_iceberg_table('public','tcskip','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"ts\",\"type\":\"timestamptz\"},{\"name\":\"status\",\"type\":\"text\"},{\"name\":\"embedding\",\"type\":\"vector(3)\"}]'::jsonb);" >/dev/null 2>&1
     q "$HOST" "INSERT INTO public.tcskip SELECT i, ($m) + interval '1 day', md5(i::text) || md5((i * 7)::text), ARRAY[1,0,0]::real[] FROM generate_series(1, 27000) AS g(i);" >/dev/null 2>&1
     for i in 1 2 3 4 5; do q "$HOST" "INSERT INTO public.tcskip VALUES ($((27000 + i)), ($m) + interval '$i days', 'small', ARRAY[$i,0,0]::real[]);" >/dev/null 2>&1; done
@@ -8814,9 +8813,9 @@ story_partitioned_cold_tables() {
         assert_eq "TC-229: duckdb-iceberg writes the delete file's file_path bounds, a data file's path, under field id 2147483646" "1/1" \
             "$(q "$HOST" "SELECT coldfront.ensure_attached(); SELECT r['f'] FROM duckdb.query('SELECT (count(*) FILTER (WHERE json_extract_string(to_json(data_file), ''\$.lower_bounds.\"2147483646\"'') = json_extract_string(to_json(data_file), ''\$.upper_bounds.\"2147483646\"'') AND json_extract_string(to_json(data_file), ''\$.lower_bounds.\"2147483646\"'') IN (SELECT file_path FROM iceberg_metadata(''ice.public.tcskip''))))::varchar || ''/'' || count(*)::varchar AS f FROM read_avro(''$mf'') WHERE data_file.content = 1') AS t(r);" | tail -1)"
     fi
-    assert_contains "TC-229: the compactor rewrites the five small files and leaves the large one" \
-        "compacted: 5 files -> 1" "$(compactor --table tcskip --target-size-mb 1 2>&1)"
-    assert_eq "TC-229: the large file's delete file stays" "1" "$(ice_deletes ice.public.tcskip)"
+    assert_contains "TC-229: the compactor rewrites the whole partition, the large file with the small ones" \
+        "compacted: 6 files -> 1" "$(compactor --table tcskip --target-size-mb 1 2>&1)"
+    assert_eq "TC-229: the delete file is applied and dropped" "0" "$(ice_deletes ice.public.tcskip)"
     assert_eq "TC-229: the row deleted from the large file stays deleted" "0" "$(q "$HOST" "SELECT count(*) FROM public.tcskip WHERE id = 1;")"
     assert_eq "TC-229: every other row survives the compaction" "27004" "$(q "$HOST" "SELECT count(*) FROM public.tcskip;")"
 
