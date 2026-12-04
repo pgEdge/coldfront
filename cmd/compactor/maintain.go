@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"time"
 
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/rest"
+	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/table/maintenance"
 )
@@ -67,14 +70,42 @@ func expireSnapshots(ctx context.Context, tbl *table.Table, retainLast int, olde
 // writer for the same table. dryRun reports candidates without deleting. Returns the
 // orphan-file count (found, in dry-run; deleted, otherwise).
 func deleteOrphans(ctx context.Context, tbl *table.Table, minAge time.Duration, dryRun bool) (int, error) {
-	res, err := maintenance.DeleteOrphanFiles(ctx, tbl,
-		maintenance.WithCleanupFilesOlderThan(minAge),
-		maintenance.WithCleanupDryRun(dryRun))
+	// The scan runs on a copy of the table, because a table takes its FileIO from
+	// the catalog again on every refresh and the deletion refreshes.
+	scan := table.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(), func(ctx context.Context) (iceio.IO, error) {
+		fsys, err := tbl.FS(ctx)
+		if l, ok := fsys.(iceio.ListableIO); ok {
+			fsys = skipEmptyDirs{l}
+		}
+		return fsys, err
+	}, nil)
+	plan, err := maintenance.PlanOrphanFiles(ctx, scan, maintenance.WithCleanupFilesOlderThan(minAge))
 	if err != nil {
 		return 0, fmt.Errorf("delete orphan files: %w", err)
 	}
 	if dryRun {
-		return len(res.OrphanFiles), nil
+		return len(plan.Files()), nil
+	}
+	res, err := maintenance.ExecuteOrphanCleanup(ctx, tbl, plan)
+	if err != nil {
+		return 0, fmt.Errorf("delete orphan files: %w", err)
 	}
 	return len(res.DeletedFiles), nil
+}
+
+// skipEmptyDirs is a workaround for iceberg-go's blob walk, which reads a
+// directory that the store lists but that holds nothing as missing, and so fails
+// the orphan scan. ADLS Gen2 lists a directory after its last file is deleted.
+// Verified against iceberg-go v0.8.0.
+// TestPlanOrphanFiles_FailsOnAnEmptyDirectory fails once that walk passes.
+type skipEmptyDirs struct{ iceio.ListableIO }
+
+// WalkDir walks root as the wrapped FileIO does and passes over such a directory.
+func (s skipEmptyDirs) WalkDir(ctx context.Context, root string, fn fs.WalkDirFunc) error {
+	return s.ListableIO.WalkDir(ctx, root, func(path string, d fs.DirEntry, err error) error {
+		if d != nil && errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fn(path, d, err)
+	})
 }

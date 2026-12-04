@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -14,11 +16,13 @@ import (
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
+	"github.com/apache/iceberg-go/table/maintenance"
 )
 
 // s3Store serves bucket bkt holding keys, each one byte, and answers 403 to a
 // request for a key or a list prefix not under scope, as a store does to the
-// vended credentials Lakekeeper scopes to a table directory.
+// vended credentials Lakekeeper scopes to a table directory. A key ending in "/"
+// is a directory that holds nothing: it lists as a prefix with no keys under it.
 func s3Store(t *testing.T, scope string, keys ...string) string {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -42,7 +46,7 @@ func s3Store(t *testing.T, scope string, keys ...string) string {
 				rest, ok := strings.CutPrefix(key, prefix)
 				dir, _, nested := strings.Cut(rest, "/")
 				switch {
-				case !ok:
+				case !ok || rest == "":
 				case nested && delimiter == "/":
 					if !dirs[dir] {
 						dirs[dir] = true
@@ -60,14 +64,11 @@ func s3Store(t *testing.T, scope string, keys ...string) string {
 	return srv.URL
 }
 
-// Orphan cleanup of a table on S3 whose store holds an object at the path of
-// the data directory as well as objects under it, and refuses a list outside
-// the table directory. The dry run reports the two objects no metadata
-// references.
-func TestDeleteOrphans_WalksAnS3TableDirectory(t *testing.T) {
-	ctx := context.Background()
+// s3Table is a table at s3://bkt/t on the s3Store of scope and keys.
+func s3Table(t *testing.T, scope string, keys ...string) *table.Table {
+	t.Helper()
 	c := &Config{}
-	c.S3.Endpoint = strings.TrimPrefix(s3Store(t, "t/", "t/data", "t/data/a.parquet", "t/metadata/v1.metadata.json"), "http://")
+	c.S3.Endpoint = strings.TrimPrefix(s3Store(t, scope, keys...), "http://")
 	c.S3.AccessKey, c.S3.SecretKey, c.S3.URLStyle = "key", "secret", "path"
 	props, err := c.storageProps()
 	if err != nil {
@@ -78,11 +79,45 @@ func TestDeleteOrphans_WalksAnS3TableDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	loc := "s3://bkt/t/metadata/v1.metadata.json"
-	tbl := table.New(table.Identifier{"ns", "t"}, meta, loc, func(ctx context.Context) (iceio.IO, error) {
+	return table.New(table.Identifier{"ns", "t"}, meta, loc, func(ctx context.Context) (iceio.IO, error) {
 		return iceio.LoadFS(ctx, props, loc)
 	}, nil)
+}
 
-	if n, err := deleteOrphans(ctx, tbl, 0, true); err != nil || n != 2 {
+// Orphan cleanup of a table on S3 whose store holds an object at the path of
+// the data directory as well as objects under it, and refuses a list outside
+// the table directory. The dry run reports the two objects no metadata
+// references.
+func TestDeleteOrphans_WalksAnS3TableDirectory(t *testing.T) {
+	tbl := s3Table(t, "t/", "t/data", "t/data/a.parquet", "t/metadata/v1.metadata.json")
+	if n, err := deleteOrphans(context.Background(), tbl, 0, true); err != nil || n != 2 {
 		t.Errorf("dry run found %d orphan files (%v), want t/data and t/data/a.parquet", n, err)
+	}
+}
+
+// emptyDir is a store whose data directory lists a partition directory that
+// holds nothing, as ADLS Gen2 lists one after its last file is deleted.
+var emptyDir = []string{"t/data/a.parquet", "t/data/p=1/", "t/data/z.parquet", "t/metadata/v1.metadata.json"}
+
+// Orphan cleanup skips the empty directory and reports the two objects no
+// metadata references, the one walked before it and the one walked after it.
+func TestDeleteOrphans_SkipsAnEmptyDirectory(t *testing.T) {
+	if n, err := deleteOrphans(context.Background(), s3Table(t, "t/", emptyDir...), 0, true); err != nil || n != 2 {
+		t.Errorf("dry run found %d orphan files (%v), want t/data/a.parquet and t/data/z.parquet", n, err)
+	}
+}
+
+// iceberg-go v0.8.0's own walk fails on the empty directory. skipEmptyDirs
+// exists for that failure and goes once this test fails.
+func TestPlanOrphanFiles_FailsOnAnEmptyDirectory(t *testing.T) {
+	if _, err := maintenance.PlanOrphanFiles(context.Background(), s3Table(t, "t/", emptyDir...)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("iceberg-go's walk returned %v, want fs.ErrNotExist", err)
+	}
+}
+
+// A table directory the store does not hold fails the scan.
+func TestDeleteOrphans_FailsOnAMissingTableDirectory(t *testing.T) {
+	if _, err := deleteOrphans(context.Background(), s3Table(t, ""), 0, true); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("dry run returned %v, want fs.ErrNotExist", err)
 	}
 }
