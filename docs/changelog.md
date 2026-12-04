@@ -125,6 +125,7 @@ this project adheres to
   clause and failed the same way.
 - A cold write and a `COPY` into a decoupled view accept arrays written as
   brace literals, such as `'{a,b}'`.
+- A `bytea` constant in a cold write stores its bytes.
 
 ## [1.0.0-beta4] - 2026-11-17
 

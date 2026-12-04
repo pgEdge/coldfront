@@ -1730,13 +1730,13 @@ story_arrays() {
     local want
     _tcarr_cleanup() {
         local t
-        for t in tcarr tcarr_dec; do
+        for t in tcarr tcarr_dec tcbin_dec; do
             q "$HOST" "SELECT coldfront.drop_iceberg_table('public','$t', true);" >/dev/null 2>&1
         done
         q "$HOST" "SELECT coldfront.release_iceberg_table('public','tcarr_adopt');" >/dev/null 2>&1
         q "$HOST" "SELECT coldfront.ensure_attached(); SELECT duckdb.raw_query('DROP TABLE IF EXISTS ice.tcarrns.tcarr_adopt'); SELECT duckdb.raw_query('DROP TABLE IF EXISTS ice.public.tcarr_2d');" >/dev/null 2>&1
-        q "$HOST" "DELETE FROM coldfront.tiered_views WHERE relname IN ('tcarr','tcarr_dec','tcarr_adopt','tcarr_2d'); DELETE FROM coldfront.archive_watermark WHERE table_name IN ('tcarr','tcarr_2d'); DELETE FROM coldfront.partition_config WHERE table_name IN ('tcarr','tcarr_2d','tcarr_tz');" >/dev/null 2>&1
-        for t in tcarr tcarr_dec tcarr_adopt; do q "$HOST" "DROP VIEW IF EXISTS public.$t CASCADE;" >/dev/null 2>&1; done
+        q "$HOST" "DELETE FROM coldfront.tiered_views WHERE relname IN ('tcarr','tcarr_dec','tcbin_dec','tcarr_adopt','tcarr_2d'); DELETE FROM coldfront.archive_watermark WHERE table_name IN ('tcarr','tcarr_2d'); DELETE FROM coldfront.partition_config WHERE table_name IN ('tcarr','tcarr_2d','tcarr_tz');" >/dev/null 2>&1
+        for t in tcarr tcarr_dec tcbin_dec tcarr_adopt; do q "$HOST" "DROP VIEW IF EXISTS public.$t CASCADE;" >/dev/null 2>&1; done
         for t in _tcarr tcarr tcarr_expect tcarr_2d _tcarr_2d tcarr_tz tcarr_src tcarr_nan; do q "$HOST" "DROP TABLE IF EXISTS public.$t CASCADE;" >/dev/null 2>&1; done
     }
     trap _tcarr_cleanup RETURN
@@ -1834,15 +1834,15 @@ EOSQL
     q "$HOST" "UPDATE public.tcarr SET nums = '{7,NULL}' WHERE id = 10 AND $cold;" >/dev/null
     assert_eq "TC-242: so does one bounded to the cold tier" '{7,NULL}' \
         "$(q "$HOST" "SELECT nums FROM public.tcarr WHERE id = 10;")"
-    # TC-243: a cross-tier move each way keeps the arrays, and finds its rows by
-    # a '{...}' literal.
+    # TC-243: a cross-tier move each way finds its rows by the constants of its
+    # condition as PostgreSQL compares them, and keeps the arrays.
     q "$HOST" "UPDATE public.tcarr SET ts = $hot + interval '6 days' WHERE tags = '{a,\"b c\"}' AND id = 12;" >/dev/null
     assert_eq "TC-243: a move to the hot tier finds its row by a '{...}' literal" "1" \
         "$(q "$HOST" "SELECT count(*) FROM public._tcarr WHERE id = 12;")"
     q "$HOST" "UPDATE public.tcarr SET ts = $m4 + interval '10 days' WHERE nums = '{1,2}' AND id = 12;" >/dev/null
     assert_eq "TC-243: and a move back to the cold tier does too" "0|1" \
         "$(q "$HOST" "SELECT (SELECT count(*) FROM public._tcarr WHERE id = 12) || '|' || count(*) FROM public.tcarr WHERE id = 12;")"
-    q "$HOST" "UPDATE public.tcarr SET ts = $hot + interval '5 days' WHERE id = 11;" >/dev/null
+    q "$HOST" "UPDATE public.tcarr SET ts = $hot + interval '5 days' WHERE blob = '\\xdeadbeef' AND id = 11;" >/dev/null
     assert_eq "TC-243: a row moved to the hot tier keeps its arrays" "$want|1" \
         "$(q "$HOST" "SELECT $cols, (SELECT count(*) FROM public._tcarr WHERE id = 11) FROM public.tcarr WHERE id = 11;")"
     q "$HOST" "UPDATE public.tcarr SET ts = $m4 + interval '8 days' WHERE id = 11;" >/dev/null
@@ -1977,6 +1977,24 @@ EOSQL
         "$(q_may "$HOST" "INSERT INTO public.tcarr_dec VALUES (8, NULL, '{{1,2},{3,4}}', NULL);")"
     assert_err "TC-249: so is one numbered from 0" "can't be cast" \
         "$(q_may "$HOST" "INSERT INTO public.tcarr_dec VALUES (8, NULL, '[0:1]={1,2}', NULL);")"
+    # TC-292: a bytea constant of a cold write is stored as its bytes. PostgreSQL
+    # spells one '\x0102ff', which DuckDB v1.5.4 reads as the byte 01 and the
+    # characters 02ff, so ColdFront writes every byte escaped. When the first
+    # check fails, DuckDB reads PostgreSQL's form and that rewrite goes.
+    assert_eq "TC-292: DuckDB v1.5.4 reads the hex form of PostgreSQL as other bytes" "0130326666" \
+        "$(q "$HOST" "SELECT r['h'] FROM duckdb.query(\$\$SELECT hex('\\x0102ff'::BLOB) AS h\$\$) r;")"
+    q "$HOST" "SELECT coldfront.create_iceberg_table('public','tcbin_dec','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"b\",\"type\":\"bytea\"},{\"name\":\"bs\",\"type\":\"bytea[]\"}]'::jsonb);" >/dev/null
+    q "$HOST" "INSERT INTO public.tcbin_dec VALUES (1, '\\x0102ff', ARRAY['\\x00ff'::bytea, '\\x'::bytea, NULL]), (2, '\\x', '{\"\\\\x0102ff\",\"\\\\x\",NULL}');" >/dev/null
+    printf '3,\\x0102ff,"{""\\\\x0102ff"",NULL}"\n' | docker exec -i -e PGUSER="$CF_DBUSER" -e PGDATABASE="$CF_DBNAME" "$HOST" "$CF_PSQL" -tA -c "COPY public.tcbin_dec FROM STDIN WITH (FORMAT csv);" >/dev/null
+    assert_eq "TC-292: a bytea constant, an ARRAY[...] of them, a '{...}' literal and COPY store PostgreSQL's bytes" \
+        "$(q "$HOST" "SELECT '\\x0102ff'::bytea, ARRAY['\\x00ff'::bytea, '\\x'::bytea, NULL] UNION ALL SELECT '\\x', '{\"\\\\x0102ff\",\"\\\\x\",NULL}' UNION ALL SELECT '\\x0102ff', '{\"\\\\x0102ff\",NULL}';")" \
+        "$(q "$HOST" "SELECT b, bs FROM public.tcbin_dec WHERE id IN (1, 2, 3) ORDER BY id;")"
+    q "$HOST" "UPDATE public.tcbin_dec SET b = '\\xdeadbeef' WHERE b = '\\x0102ff' AND id = 1;" >/dev/null
+    assert_eq "TC-292: a cold UPDATE finds a row by a bytea constant and writes one" '\xdeadbeef' \
+        "$(q "$HOST" "SELECT b FROM public.tcbin_dec WHERE id = 1;")"
+    q "$HOST" "SET bytea_output = 'escape'; INSERT INTO public.tcbin_dec VALUES (4, '\\x0102ff', NULL);" >/dev/null
+    assert_eq "TC-292: a constant written under bytea_output = escape is the same bytes" '\x0102ff' \
+        "$(q "$HOST" "SELECT b FROM public.tcbin_dec WHERE id = 4;")"
     q "$HOST" "PREPARE tcarr_dec_ins(text[], integer[]) AS INSERT INTO public.tcarr_dec VALUES (3, \$1, \$2, NULL); EXECUTE tcarr_dec_ins(ARRAY['a,b', NULL], '{1,2}');" >/dev/null
     assert_eq "TC-249: an INSERT with bound array parameters" '{"a,b",NULL}|{1,2}' \
         "$(q "$HOST" "SELECT tags, nums FROM public.tcarr_dec WHERE id = 3;")"

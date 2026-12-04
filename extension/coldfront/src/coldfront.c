@@ -3034,17 +3034,23 @@ cf_refuse_unrendered_jsonb(Query *query)
 }
 
 /*
- * An array constant of a cold write, in a form DuckDB reads. PostgreSQL spells
- * one {1,2,3}, and DuckDB's cast from text to a list takes [1,2,3].
+ * A constant of a cold write whose PostgreSQL text DuckDB does not read, in a
+ * form DuckDB reads.
  *
- * A real[] constant, the type a vector column's view exposes, goes as its text
- * between brackets, cast back to real[]: one literal a vector. DuckDB v1.5.4
- * takes 1.4 s to read 1,000 vectors of 1,024 elements written that way and
- * 11.7 s to read them as ARRAY[...] constructors.
+ * PostgreSQL spells a bytea constant '\x0102ff', which DuckDB v1.5.4 reads as
+ * the byte 01 and the characters 02ff. The constant goes as text with every
+ * byte escaped, '\x01\x02\xFF', cast to bytea.
+ *
+ * PostgreSQL spells an array constant {1,2,3}, and DuckDB's cast from text to a
+ * list takes [1,2,3]. A real[] constant, the type a vector column's view
+ * exposes, goes as its text between brackets, cast back to real[]: one literal a
+ * vector. DuckDB v1.5.4 takes 1.4 s to read 1,000 vectors of 1,024 elements
+ * written that way and 11.7 s to read them as ARRAY[...] constructors.
  *
  * No other array's text is exact between brackets, because PostgreSQL leaves a
  * ] inside an element unquoted. Any other array becomes the ARRAY[...] of its
- * elements, each a constant of the element type.
+ * elements, each a constant of the element type that this function rewrites in
+ * turn.
  *
  * An array the cold tier does not hold, of more than one dimension or not
  * numbered from 1, stays as it is, and DuckDB refuses its text.
@@ -3066,8 +3072,21 @@ cf_cold_const_mutator(Node *node, void *ctx)
         return NULL;
     if (IsA(node, Query))
         return (Node *) query_tree_mutator((Query *) node, cf_cold_const_mutator, ctx, 0);
-    if (!IsA(node, Const) || c->constisnull || !type_is_array(c->consttype))
+    if (!IsA(node, Const) || c->constisnull)
         return expression_tree_mutator(node, cf_cold_const_mutator, ctx);
+    if (c->consttype == BYTEAOID)
+    {
+        bytea         *b = DatumGetByteaPP(c->constvalue);
+        StringInfoData s;
+
+        initStringInfo(&s);
+        for (Size i = 0; i < VARSIZE_ANY_EXHDR(b); i++)
+            appendStringInfo(&s, "\\x%02X", (unsigned char) VARDATA_ANY(b)[i]);
+        return coerce_to_target_type(NULL, cf_text_const(s.data), TEXTOID, BYTEAOID, -1,
+                                     COERCION_EXPLICIT, COERCE_EXPLICIT_CAST, -1);
+    }
+    if (!type_is_array(c->consttype))
+        return node;
     arr = DatumGetArrayTypeP(c->constvalue);
     if (ARR_NDIM(arr) > 1 || (ARR_NDIM(arr) == 1 && ARR_LBOUND(arr)[0] != 1))
         return node;
@@ -3091,14 +3110,14 @@ cf_cold_const_mutator(Node *node, void *ctx)
         ae->elements = lappend(ae->elements,
                                makeConst(ARR_ELEMTYPE(arr), c->consttypmod, c->constcollid,
                                          len, vals[i], nulls[i], byval));
-    return (Node *) ae;
+    return expression_tree_mutator((Node *) ae, cf_cold_const_mutator, ctx);
 }
 
 /* The cold half of a write as DuckDB runs it: the statement with the read rewrite
  * and its refusals, which its condition and a decoupled INSERT's source need as a
- * read DuckDB runs does, and its array constants as DuckDB reads them. A real[]
- * constant's text is written here, under extra_float_digits = 3, so it holds
- * every digit of its values whatever the session's setting. */
+ * read DuckDB runs does, and its bytea and array constants as DuckDB reads them.
+ * A real[] constant's text is written here, under extra_float_digits = 3, so it
+ * holds every digit of its values whatever the session's setting. */
 static Query *
 cf_cold_query(Query *query)
 {
