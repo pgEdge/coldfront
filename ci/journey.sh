@@ -2181,6 +2181,22 @@ EOSQL
 )
     assert_eq "a decoupled INSERT stamps the nearest cluster" "0" "$(extract DEC_ASG "$DA")"
 
+    # A clustered decoupled INSERT is re-emitted over a derived table, which
+    # cannot hold an OVERRIDING clause. Its own table, so nothing else in this
+    # story depends on these rows.
+    out=$(q_may "$HOST" "SELECT coldfront.create_iceberg_table('public','icecopy','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"ts\",\"type\":\"timestamptz\"},{\"name\":\"embedding\",\"type\":\"vector(3)\"}]'::jsonb);")
+    case "$out" in *ERROR*) fail "create_iceberg_table('public','icecopy'): $out";; esac
+    q "$HOST" "INSERT INTO coldfront.vector_config (schema_name, table_name, column_name, nlist, nprobe) VALUES ('public','icecopy','embedding',2,1);" >/dev/null
+    q "$HOST" "INSERT INTO coldfront.vector_centroids (schema_name, table_name, column_name, generation, centroid_id, centroid) VALUES ('public','icecopy','embedding',1,0,ARRAY[7,-8.25,9]::real[]),('public','icecopy','embedding',1,1,ARRAY[-1,-1,-1]::real[]);" >/dev/null
+    q "$HOST" "UPDATE coldfront.vector_config SET generation = 1 WHERE table_name = 'icecopy';" >/dev/null
+    local DC; DC=$(qf "$HOST" <<'EOSQL'
+INSERT INTO icecopy (id, ts, embedding) OVERRIDING SYSTEM VALUE VALUES (3, '2026-01-01 10:00:02+00', '[-1,-1,-2]'::vector);
+SELECT coldfront.ensure_attached();
+SELECT 'COPY_ASG3:' || r['_cf_vec_list_embedding'] FROM iceberg_scan('ice.public.icecopy') r WHERE r['id'] = 3;
+EOSQL
+)
+    assert_eq "INSERT OVERRIDING SYSTEM VALUE assigns the row to its nearest cluster" "1" "$(extract COPY_ASG3 "$DC")"
+
     # Two vector columns on one table. Each gets its own cluster column and its own
     # assignment; only the first gets the file sort order, so only its probe prunes.
     # Its own table, so nothing above depends on the second column existing.

@@ -119,6 +119,10 @@ this project adheres to
   until the node's clock has passed that claim's ticket. The cold write adds
   up those sleeps across every peer claim that the write waits behind. The
   cold write fails when a further sleep would take that total past ten seconds.
+- An `INSERT ... OVERRIDING SYSTEM VALUE` into a decoupled view with a
+  clustered vector column stores its rows; the statement failed with
+  `syntax error at or near "VALUE"`. A `COPY` into such a view writes that
+  clause and failed the same way.
 
 ## [1.0.0-beta4] - 2026-11-17
 

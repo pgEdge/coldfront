@@ -3101,7 +3101,8 @@ emit_cold(Query *query, TieredViewInfo *info, ColdParamSet *ps, bool in_plpgsql)
         char *col_list = insert_targetlist_collist(query);
         char *with_cluster = build_iceberg_only_insert_with_cluster(
             query, info,
-            fold_leading_with(&dr, skip_leading_collist(dr.rest)), col_list);
+            fold_leading_with(&dr, skip_override_clause(skip_leading_collist(dr.rest),
+                                                        query->override)), col_list);
         if (with_cluster != NULL)
             cold_dml = normalize_casts_for_duckdb(with_cluster);
     }
@@ -3964,8 +3965,9 @@ build_cold_sink_select(const char *vschema, const char *vname, const HotColumns 
 }
 
 /* The deparsed INSERT spells OVERRIDING SYSTEM VALUE or OVERRIDING USER VALUE
- * between the column list and the source; the hot INSERT restates it, so the
- * source text drops it. */
+ * between the column list and the source. The source text drops it: the hot
+ * INSERT restates it, and an Iceberg table has no identity column for it to act
+ * on, so the clustered re-emission's derived table goes without it. */
 static const char *
 skip_override_clause(const char *rest, OverridingKind override)
 {
