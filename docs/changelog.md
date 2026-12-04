@@ -77,6 +77,8 @@ this project adheres to
 - The compactor's `--orphans` step refuses a table whose `gc.enabled` property
   is `false`, as `--expire-snapshots` does, because another table can
   reference the files under its location. ColdFront does not set the property.
+- The compactor retries a compaction or expiry commit that the catalog
+  rejects with HTTP 409 up to four times.
 
 ### Fixed
 
@@ -109,6 +111,14 @@ this project adheres to
   of the file. With a `--target-size-mb` above the default, such a compaction
   failed with `delete data file paths must be unique` or removed rows of the
   file without an error.
+- Two nodes could both hold the bakery for one table when their clocks
+  disagreed by more than a few milliseconds. One of the two commits then
+  failed with HTTP 409. A bakery ticket is the node's clock. A node could
+  acknowledge a peer's claim and then take an older ticket. A node now takes
+  no ticket older than an open peer claim. A cold write on the node sleeps
+  until the node's clock has passed that claim's ticket. The cold write adds
+  up those sleeps across every peer claim that the write waits behind. The
+  cold write fails when a further sleep would take that total past ten seconds.
 
 ## [1.0.0-beta4] - 2026-11-17
 

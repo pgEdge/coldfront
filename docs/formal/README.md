@@ -37,6 +37,8 @@ an explicit applier. The following table describes its files and their roles:
 | `Bakery_reaper_quiet.cfg` | This config checks the poke's case (`Reaper=TRUE`, `NodeRetries=FALSE`): the crash strands a claim on a node no local writer or new peer claim ever reaches again, while a peer that already deferred behind it waits. Only the waiter's poke reaches that node. `SurvivorProgress` HOLDS and safety holds. |
 | `Bakery_adopt_race.cfg` | This config checks table registration OUTSIDE the bakery (`AdoptClaims=FALSE`, one writer per node on two nodes). `_adopt_preflight` reads only the calling node's `coldfront.tiered_views`, so while the peer's row is in flight both preflights pass and both nodes INSERT. `NoDoubleRegistration` is EXPECTED to be violated. On a mesh the rows then replicate into each other and the second violates `UNIQUE (iceberg_table)` inside the apply worker, where no status field reports it. |
 | `Bakery_adopt.cfg` | This config checks registration UNDER the claim (`AdoptClaims=TRUE`) in the same topology. The second node cannot reach its preflight until the first releases, and the release runs in the COMMIT callback, after the registry row is committed and ahead of the drained ack that frees the waiter. `NoDoubleRegistration` HOLDS *and* the four safety invariants hold: adding a claimant costs nothing the bakery already guarantees. |
+| `Bakery_clock.cfg` | This config checks two nodes whose clocks disagree, with one writer on each node. `MaxTickets` is above the number of writers, and the ordering is the patched async one. With `TicketFloor=TRUE`, `coldfront._insert_claim` takes no ticket smaller than a peer claim in the node's view. `NoLakekeeperConflict`, the other safety invariants and `EventualProgress` HOLD. The config leaves `TicketOrderPreserved` out, because two claims that never overlap can commit out of ticket order. |
+| `Bakery_clock_race.cfg` | This config checks the same clocks with `TicketFloor=FALSE`. A node acks a peer's claim and then takes a smaller ticket, which the peer acks at once. As a result, both writers clear the bakery. `NoLakekeeperConflict` is EXPECTED to be violated. |
 
 ## Properties
 
@@ -61,7 +63,8 @@ These properties must hold; TLC checks them as `INVARIANTS`:
 - `TicketOrderPreserved` states that committed snapshots are appended in the
   order their owners' tickets were granted. The bakery's min-ticket gate
   ensures this structurally; the model encodes it as an invariant for
-  documentation.
+  documentation. The property assumes one clock, so `Bakery_clock.cfg` and
+  `Bakery_clock_race.cfg` do not check it.
 - `NoDoubleRegistration` states that at most one node registers a given Iceberg
   table. `Bakery_adopt.cfg` and `Bakery_adopt_race.cfg` check it.
 - `NoAckOutlivesClaim` states that every ack answers a claim its node still
@@ -185,6 +188,14 @@ java -cp $TLA tlc2.TLC -workers auto -deadlock -config Bakery_adopt_race.cfg Bak
 #      same topology.  All hold: NoDoubleRegistration AND the four safety
 #      invariants.
 java -cp $TLA tlc2.TLC -workers auto -deadlock -config Bakery_adopt.cfg Bakery.tla
+
+# p. This run checks nodes whose clocks disagree (TicketFloor=TRUE).  All
+#      hold: the safety invariants AND EventualProgress.
+java -cp $TLA tlc2.TLC -workers auto -deadlock -config Bakery_clock.cfg Bakery.tla
+
+# q. This run checks the same clocks with no ticket floor (TicketFloor=FALSE).
+#      EXPECTED FAILURE: NoLakekeeperConflict is violated.
+java -cp $TLA tlc2.TLC -workers auto -deadlock -config Bakery_clock_race.cfg Bakery.tla
 ```
 
 The `-deadlock` flag tells TLC not to flag final stuttering states as errors.
@@ -375,6 +386,19 @@ faithfully because they affect protocol correctness:
   only where the marker is set on a stock binary.
 - The bakery's min-ticket spin in
   [_claim_iceberg_lock](https://github.com/pgEdge/ColdFront/blob/main/extension/coldfront/coldfront--1.0.sql).
+- The ticket. A ticket from `snowflake.nextval()` is the node's wall clock. A
+  node whose clock is behind can take a ticket smaller than one a peer
+  already holds. `BeginClaim` takes any unused ticket above the node's
+  earlier tickets. A clock runs at most `MaxTickets` minus the number of
+  writers ahead of the number of tickets taken. With `MaxTickets` equal to
+  the number of writers, the tickets follow the order in which the writers
+  claim. A larger `MaxTickets` models clocks that disagree. `TicketFloor=TRUE`
+  is `_insert_claim` taking no ticket smaller than a peer claim in the node's
+  view. The model does not represent the passage of time. The sleep in
+  `_claim_iceberg_lock` lasts until the node's clock has passed the peer's
+  ticket. The model writes that sleep as `BeginClaim` taking a larger ticket.
+  Sleeps that would total more than ten seconds for one writer are an error,
+  and the writer takes no claim.
 - The deferred release, in which pg_duckdb commits the Iceberg transaction at
   `XACT_EVENT_PRE_COMMIT` and coldfront's XactCallback `DELETE`s the claim at
   `XACT_EVENT_COMMIT`, so the commit always precedes the release whatever order
@@ -515,17 +539,18 @@ models are only as useful as their fidelity.
 
 ## Bounds
 
-`MaxTickets = 6, MaxIcebergLen = 5, |Writers| = 3` is the default bound
+`MaxTickets = 3, MaxIcebergLen = 5, |Writers| = 3` is the default bound
 (`MaxCrashes` is 1 in the crash configs and 0 elsewhere; the same-node configs
-and the single-node config use `MaxTickets = 3` with writers `{a1, a2, b1}`
-and `{a1, a2, a3}`, and the adopt configs use `MaxTickets = 2` and
-`MaxIcebergLen = 4` with writers `{a1, b1}`). Every config checks in seconds on
-a modern laptop. `SYMMETRY` on `Writers` (up to a ~6× reduction at 3 writers)
+and the single-node config use writers `{a1, a2, b1}` and `{a1, a2, a3}`, the
+adopt configs use `MaxTickets = 2` and `MaxIcebergLen = 4` with writers
+`{a1, b1}`, and the clock configs use the same writers and `MaxIcebergLen`
+with `MaxTickets = 3`). Every config checks in seconds on a modern laptop.
+`SYMMETRY` on `Writers` (up to a ~6× reduction at 3 writers)
 is per-config: the liveness configs (`Bakery_live.cfg`, `Bakery_fixed.cfg`)
 run without it (symmetry reduction is unsound with liveness checking), and the
 same-node and single-node configs run without it (`a1`/`a2`/`b1` are not
-interchangeable under `NodeParts`), and so do the two adopt configs; the other
-configs declare it.
+interchangeable under `NodeParts`), and so do the two adopt configs and the
+two clock configs; the other configs declare it.
 
 The model is small enough that larger bounds are interesting only if a
 regression is suspected.
