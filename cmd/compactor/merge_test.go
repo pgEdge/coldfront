@@ -30,7 +30,7 @@ func mergeSchema() *iceberg.Schema {
 func localTable(t *testing.T, props iceberg.Properties, opts ...catalog.CreateTableOpt) (context.Context, *table.Table, catalog.Catalog) {
 	t.Helper()
 	ctx := context.Background()
-	cat, err := hadoop.NewCatalog("test", "file://"+t.TempDir(), nil)
+	cat, err := hadoop.NewCatalog(ctx, "test", "file://"+t.TempDir(), nil)
 	if err != nil {
 		t.Fatalf("load catalog: %v", err)
 	}
