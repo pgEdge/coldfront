@@ -1817,8 +1817,8 @@ EOSQL
     q "$HOST" "INSERT INTO public.tcarr (id, ts, tags, nums) VALUES (12, $m4 + interval '10 days', '{a,\"b c\"}', '{1,2}');" >/dev/null
     assert_eq "TC-241: a tiered INSERT takes a brace literal, its source running in PostgreSQL" '{a,"b c"}|{1,2}' \
         "$(q "$HOST" "SELECT tags, nums FROM public.tcarr WHERE id = 12;")"
-    # TC-242: a cold UPDATE writes an ARRAY[...] literal and bound parameters; a
-    # brace literal reaches DuckDB as text and is refused.
+    # TC-242: a cold UPDATE writes an ARRAY[...] literal, bound parameters and a
+    # '{...}' literal, which reaches DuckDB as the array it spells.
     q "$HOST" "UPDATE public.tcarr SET tags = ARRAY['x', NULL, 'y,z'], nums = ARRAY[5] WHERE id = 10;" >/dev/null
     assert_eq "TC-242: a cold UPDATE writes an ARRAY[...] literal" '{x,NULL,"y,z"}|{5}' \
         "$(q "$HOST" "SELECT tags, nums FROM public.tcarr WHERE id = 10;")"
@@ -1826,9 +1826,22 @@ EOSQL
     assert_eq "TC-242: a cold UPDATE writes bound array parameters" \
         "$(q "$HOST" "SELECT ARRAY['p,q', 'r\"s', E'tab\\tx'], '{0.5,NULL}'::numeric(10,2)[], '{2.5,NULL}'::real[];")" \
         "$(q "$HOST" "SELECT tags, amounts, reals FROM public.tcarr WHERE id = 10;")"
-    assert_err "TC-242: a brace literal in a cold UPDATE is refused" "can't be cast" \
-        "$(q_may "$HOST" "UPDATE public.tcarr SET tags = '{a,b}' WHERE id = 10;")"
-    # TC-243: a cross-tier move each way keeps the arrays.
+    q "$HOST" "UPDATE public.tcarr SET tags = '{\"p,q\",a]b,NULL}' WHERE id = 10;" >/dev/null
+    assert_eq "TC-242: a cold UPDATE writes a '{...}' literal as PostgreSQL's array" \
+        "$(q "$HOST" "SELECT '{\"p,q\",a]b,NULL}'::text[];")" \
+        "$(q "$HOST" "SELECT tags FROM public.tcarr WHERE id = 10;")"
+    # That UPDATE reaches both tiers; one bounded to the cold tier runs in DuckDB alone.
+    q "$HOST" "UPDATE public.tcarr SET nums = '{7,NULL}' WHERE id = 10 AND $cold;" >/dev/null
+    assert_eq "TC-242: so does one bounded to the cold tier" '{7,NULL}' \
+        "$(q "$HOST" "SELECT nums FROM public.tcarr WHERE id = 10;")"
+    # TC-243: a cross-tier move each way keeps the arrays, and finds its rows by
+    # a '{...}' literal.
+    q "$HOST" "UPDATE public.tcarr SET ts = $hot + interval '6 days' WHERE tags = '{a,\"b c\"}' AND id = 12;" >/dev/null
+    assert_eq "TC-243: a move to the hot tier finds its row by a '{...}' literal" "1" \
+        "$(q "$HOST" "SELECT count(*) FROM public._tcarr WHERE id = 12;")"
+    q "$HOST" "UPDATE public.tcarr SET ts = $m4 + interval '10 days' WHERE nums = '{1,2}' AND id = 12;" >/dev/null
+    assert_eq "TC-243: and a move back to the cold tier does too" "0|1" \
+        "$(q "$HOST" "SELECT (SELECT count(*) FROM public._tcarr WHERE id = 12) || '|' || count(*) FROM public.tcarr WHERE id = 12;")"
     q "$HOST" "UPDATE public.tcarr SET ts = $hot + interval '5 days' WHERE id = 11;" >/dev/null
     assert_eq "TC-243: a row moved to the hot tier keeps its arrays" "$want|1" \
         "$(q "$HOST" "SELECT $cols, (SELECT count(*) FROM public._tcarr WHERE id = 11) FROM public.tcarr WHERE id = 11;")"
@@ -1938,8 +1951,8 @@ EOSQL
         assert_eq "TC-248: and left the table as it was" "p|0" \
             "$(q "$HOST" "SELECT (SELECT relkind::text FROM pg_class WHERE relname = 'tcarr_2d' AND relnamespace = 'public'::regnamespace) || '|' || (SELECT count(*) FROM coldfront.archive_watermark WHERE table_name = 'tcarr_2d');")"
     fi
-    # TC-249: a decoupled table takes arrays written as ARRAY[...] and as bound
-    # parameters, and refuses a brace literal, which reaches DuckDB as text.
+    # TC-249: a decoupled table takes arrays written as ARRAY[...], as bound
+    # parameters and as '{...}' literals, the one spelling COPY has for an array.
     q "$HOST" "SELECT coldfront.create_iceberg_table('public','tcarr_dec','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"tags\",\"type\":\"text[]\"},{\"name\":\"nums\",\"type\":\"integer[]\"},{\"name\":\"amounts\",\"type\":\"numeric(10,2)[]\"}]'::jsonb);" >/dev/null
     assert_eq "TC-249: the decoupled view reads the arrays as arrays" "text[]|integer[]|numeric(10,2)[]" \
         "$(q "$HOST" "SELECT string_agg(format_type(atttypid, atttypmod), '|' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'public.tcarr_dec'::regclass AND attname IN ('tags', 'nums', 'amounts');")"
@@ -1950,8 +1963,20 @@ EOSQL
     q "$HOST" "PREPARE tcarr_dec_set(text[]) AS UPDATE public.tcarr_dec SET tags = \$1 WHERE id = 1; EXECUTE tcarr_dec_set('{p,\"q r\"}');" >/dev/null
     assert_eq "TC-249: an UPDATE with a bound array parameter" '{p,"q r"}' \
         "$(q "$HOST" "SELECT tags FROM public.tcarr_dec WHERE id = 1;")"
-    assert_err "TC-249: a brace literal in a decoupled INSERT is refused" "can't be cast" \
-        "$(q_may "$HOST" "INSERT INTO public.tcarr_dec VALUES (2, '{a}', NULL, NULL);")"
+    q "$HOST" "INSERT INTO public.tcarr_dec VALUES (2, '{plain,\"with,comma\",a]b,\"],[\",NULL,\"\",\"back\\\\slash\",a''b}', '{1,NULL}', '{1.25,NULL}'), (6, '{}', '{}', '{}');" >/dev/null
+    assert_eq "TC-249: an INSERT of '{...}' literals reads back as PostgreSQL's arrays" \
+        "$(q "$HOST" "SELECT '{plain,\"with,comma\",a]b,\"],[\",NULL,\"\",\"back\\\\slash\",a''b}'::text[], '{1,NULL}'::integer[], '{1.25,NULL}'::numeric(10,2)[] UNION ALL SELECT '{}', '{}', '{}';")" \
+        "$(q "$HOST" "SELECT tags, nums, amounts FROM public.tcarr_dec WHERE id IN (2, 6) ORDER BY id;")"
+    printf '7,"{x,""y z"",NULL}","{4,5}","{2.50}"\n' | docker exec -i -e PGUSER="$CF_DBUSER" -e PGDATABASE="$CF_DBNAME" "$HOST" "$CF_PSQL" -tA -c "COPY public.tcarr_dec FROM STDIN WITH (FORMAT csv);" >/dev/null
+    assert_eq "TC-249: COPY loads the arrays it writes as '{...}'" \
+        "$(q "$HOST" "SELECT '{x,\"y z\",NULL}'::text[], '{4,5}'::integer[], '{2.50}'::numeric(10,2)[];")" \
+        "$(q "$HOST" "SELECT tags, nums, amounts FROM public.tcarr_dec WHERE id = 7;")"
+    # An Iceberg list holds one dimension, numbered from 1. A '{...}' literal of
+    # any other shape is refused, never stored flattened or renumbered.
+    assert_err "TC-249: a '{...}' literal of two dimensions is refused" "can't be cast" \
+        "$(q_may "$HOST" "INSERT INTO public.tcarr_dec VALUES (8, NULL, '{{1,2},{3,4}}', NULL);")"
+    assert_err "TC-249: so is one numbered from 0" "can't be cast" \
+        "$(q_may "$HOST" "INSERT INTO public.tcarr_dec VALUES (8, NULL, '[0:1]={1,2}', NULL);")"
     q "$HOST" "PREPARE tcarr_dec_ins(text[], integer[]) AS INSERT INTO public.tcarr_dec VALUES (3, \$1, \$2, NULL); EXECUTE tcarr_dec_ins(ARRAY['a,b', NULL], '{1,2}');" >/dev/null
     assert_eq "TC-249: an INSERT with bound array parameters" '{"a,b",NULL}|{1,2}' \
         "$(q "$HOST" "SELECT tags, nums FROM public.tcarr_dec WHERE id = 3;")"

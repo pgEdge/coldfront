@@ -3034,40 +3034,69 @@ cf_refuse_unrendered_jsonb(Query *query)
 }
 
 /*
- * A real[] constant of a cold write, in a form DuckDB reads. real[] is the type
- * a vector column's view exposes. PostgreSQL spells the constant {1,2,3}, and
- * DuckDB's cast from text to a list takes [1,2,3], so the constant goes as its
- * text between brackets, cast back to real[].
+ * An array constant of a cold write, in a form DuckDB reads. PostgreSQL spells
+ * one {1,2,3}, and DuckDB's cast from text to a list takes [1,2,3].
+ *
+ * A real[] constant, the type a vector column's view exposes, goes as its text
+ * between brackets, cast back to real[]: one literal a vector. DuckDB v1.5.4
+ * takes 1.4 s to read 1,000 vectors of 1,024 elements written that way and
+ * 11.7 s to read them as ARRAY[...] constructors.
+ *
+ * No other array's text is exact between brackets, because PostgreSQL leaves a
+ * ] inside an element unquoted. Any other array becomes the ARRAY[...] of its
+ * elements, each a constant of the element type.
  *
  * An array the cold tier does not hold, of more than one dimension or not
  * numbered from 1, stays as it is, and DuckDB refuses its text.
  */
 static Node *
-cf_real_array_const_mutator(Node *node, void *ctx)
+cf_cold_const_mutator(Node *node, void *ctx)
 {
     Const     *c = (Const *) node;
     ArrayType *arr;
-    char      *lit;
+    ArrayExpr *ae;
+    int16      len;
+    bool       byval;
+    char       align;
+    Datum     *vals;
+    bool      *nulls;
+    int        n;
 
     if (node == NULL)
         return NULL;
     if (IsA(node, Query))
-        return (Node *) query_tree_mutator((Query *) node, cf_real_array_const_mutator, ctx, 0);
-    if (!IsA(node, Const) || c->constisnull || c->consttype != FLOAT4ARRAYOID)
-        return expression_tree_mutator(node, cf_real_array_const_mutator, ctx);
+        return (Node *) query_tree_mutator((Query *) node, cf_cold_const_mutator, ctx, 0);
+    if (!IsA(node, Const) || c->constisnull || !type_is_array(c->consttype))
+        return expression_tree_mutator(node, cf_cold_const_mutator, ctx);
     arr = DatumGetArrayTypeP(c->constvalue);
     if (ARR_NDIM(arr) > 1 || (ARR_NDIM(arr) == 1 && ARR_LBOUND(arr)[0] != 1))
         return node;
-    lit = OidOutputFunctionCall(F_ARRAY_OUT, c->constvalue);
-    lit[0] = '[';
-    lit[strlen(lit) - 1] = ']';
-    return coerce_to_target_type(NULL, cf_text_const(lit), TEXTOID, FLOAT4ARRAYOID, -1,
-                                 COERCION_EXPLICIT, COERCE_EXPLICIT_CAST, -1);
+    if (c->consttype == FLOAT4ARRAYOID)
+    {
+        char *lit = OidOutputFunctionCall(F_ARRAY_OUT, c->constvalue);
+
+        lit[0] = '[';
+        lit[strlen(lit) - 1] = ']';
+        return coerce_to_target_type(NULL, cf_text_const(lit), TEXTOID, FLOAT4ARRAYOID, -1,
+                                     COERCION_EXPLICIT, COERCE_EXPLICIT_CAST, -1);
+    }
+    get_typlenbyvalalign(ARR_ELEMTYPE(arr), &len, &byval, &align);
+    deconstruct_array(arr, ARR_ELEMTYPE(arr), len, byval, align, &vals, &nulls, &n);
+    ae = makeNode(ArrayExpr);
+    ae->array_typeid = c->consttype;
+    ae->array_collid = c->constcollid;
+    ae->element_typeid = ARR_ELEMTYPE(arr);
+    ae->location = -1;
+    for (int i = 0; i < n; i++)
+        ae->elements = lappend(ae->elements,
+                               makeConst(ARR_ELEMTYPE(arr), c->consttypmod, c->constcollid,
+                                         len, vals[i], nulls[i], byval));
+    return (Node *) ae;
 }
 
 /* The cold half of a write as DuckDB runs it: the statement with the read rewrite
  * and its refusals, which its condition and a decoupled INSERT's source need as a
- * read DuckDB runs does, and its real[] constants as DuckDB reads them. Such a
+ * read DuckDB runs does, and its array constants as DuckDB reads them. A real[]
  * constant's text is written here, under extra_float_digits = 3, so it holds
  * every digit of its values whatever the session's setting. */
 static Query *
@@ -3078,7 +3107,7 @@ cf_cold_query(Query *query)
 
     (void) set_config_option("extra_float_digits", "3", PGC_USERSET, PGC_S_SESSION,
                              GUC_ACTION_SAVE, true, 0, false);
-    query = (Query *) cf_real_array_const_mutator(
+    query = (Query *) cf_cold_const_mutator(
         cf_json_builder_mutator((Node *) copyObject(query), &jc), NULL);
     AtEOXact_GUC(true, nest);
     return query;
