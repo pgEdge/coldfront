@@ -8497,12 +8497,12 @@ story_compactor_advanced() {
     # TC-135: non-default --target-size-mb accepted; dry-run exits 0.
     local out135 ec135
     out135=$(compactor --table events \
-            --target-size-mb 512 --dry-run 2>&1)
+            --target-size-mb 256 --dry-run 2>&1)
     ec135=$?
     if [ "$ec135" -eq 0 ]; then
-        pass "TC-135: --target-size-mb 512 accepted; dry-run exits 0"
+        pass "TC-135: --target-size-mb 256 accepted; dry-run exits 0"
     else
-        fail "TC-135: --target-size-mb 512 dry-run failed (exit $ec135): $out135"
+        fail "TC-135: --target-size-mb 256 dry-run failed (exit $ec135): $out135"
     fi
 
     # TC-270: a target below 1 MiB, one whose byte count overflows, and an orphan

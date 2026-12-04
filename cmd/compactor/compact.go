@@ -37,6 +37,7 @@ type planResult struct {
 	sortKey iceberg.NestedField // the column to merge on, when sorted
 	keep    map[string]bool     // delete files that also apply to a data file the plan leaves out (see keptDeletes)
 	skipped string              // non-empty: why the rewrite must leave this table alone
+	target  int64               // the output file size in bytes
 }
 
 // sortKeyProp names the column a table's data files are ordered by. Set it on
@@ -99,6 +100,9 @@ func planCompaction(ctx context.Context, cat catalog.Catalog, ns, name string, t
 	if err != nil {
 		return nil, nil, loadTableErr(ns, name, err)
 	}
+	if targetSize == 0 {
+		targetSize = tbl.Properties().GetInt64(table.WriteTargetFileSizeBytesKey, table.WriteTargetFileSizeBytesDefault)
+	}
 	sortKey, sorted, err := sortField(tbl.Properties(), tbl.Schema())
 	if err != nil {
 		return tbl, &planResult{skipped: err.Error()}, nil
@@ -151,7 +155,7 @@ func planCompaction(ctx context.Context, cat catalog.Catalog, ns, name string, t
 		}
 	}
 	return tbl, &planResult{groups: groups, plan: plan, sorted: sorted, sortKey: sortKey,
-		keep: keptDeletes(live, tasks, groups)}, nil
+		keep: keptDeletes(live, tasks, groups), target: targetSize}, nil
 }
 
 // wholeFiles returns one task per data file, covering all of the file, and the
@@ -264,8 +268,8 @@ func keptDeletes(live map[string]bool, tasks []table.FileScanTask, groups []tabl
 // WHOLE read->rewrite->commit so the commit's parent snapshot is captured under
 // the claim, the stock-ordering discipline proved safe in docs/formal
 // (Bakery.cfg).
-func rewrite(ctx context.Context, tbl *table.Table, p *planResult, targetSize int64) (*table.RewriteResult, error) {
-	opts := []table.CompactionGroupOption{table.WithCompactionTargetFileSize(targetSize)}
+func rewrite(ctx context.Context, tbl *table.Table, p *planResult) (*table.RewriteResult, error) {
+	opts := []table.CompactionGroupOption{table.WithCompactionTargetFileSize(p.target)}
 	if p.sorted {
 		order, err := table.NewSortOrder(table.InitialSortOrderID, []table.SortField{{
 			SourceIDs: []int{p.sortKey.ID}, Transform: iceberg.IdentityTransform{},
@@ -283,7 +287,7 @@ func rewrite(ctx context.Context, tbl *table.Table, p *planResult, targetSize in
 
 	for _, g := range p.groups {
 		gr, err := table.ExecuteCompactionGroup(ctx, tbl, g,
-			append(opts, table.WithCompactionScanConcurrency(readWorkers(g, targetSize)))...)
+			append(opts, table.WithCompactionScanConcurrency(readWorkers(g, p.target)))...)
 		if err != nil {
 			return nil, fmt.Errorf("rewrite data files: %w", err)
 		}

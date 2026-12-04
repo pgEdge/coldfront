@@ -332,7 +332,7 @@ each property, its value, and what reads it:
 | Property | Value | Read by |
 |---|---|---|
 | `write.parquet.row-group-limit` | `2048` | iceberg-go |
-| `write.target-file-size-bytes` | `536870912`, unpartitioned only | DuckDB writes |
+| `write.target-file-size-bytes` | `536870912`, unpartitioned only | DuckDB writes and the compactor |
 | `coldfront.sort-key` | the cluster column, then the primary key on a tiered table (the cluster column alone on a decoupled one) | the compactor |
 
 Row groups are the pruning granularity: the Parquet reader skips a row group
@@ -352,8 +352,9 @@ The file target is large because on object storage every file a query touches
 is a billed round trip. A partitioned table (every tiered table, and a
 decoupled one created with `p_partition_cols`) is created without it: DuckDB
 refuses the property on a partitioned table and does not split a partitioned
-write by size anyway. The compactor ignores the property on every table and
-takes its target from `--target-size-mb` (default 128 MiB).
+write by size anyway. The compactor takes its target from `--target-size-mb`
+when the flag is given and from this property otherwise, and uses 512 MiB for a
+table without the property.
 
 The compactor sorts on the sort key's leading column only. The key after it is
 a tiebreak for determinism in the archiver's own `ORDER BY`, not a pruning aid:

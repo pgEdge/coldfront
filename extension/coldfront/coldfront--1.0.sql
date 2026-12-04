@@ -2493,9 +2493,9 @@ $$;
 -- The file target is large because on object storage every file a query touches is
 -- a billed round trip. A partitioned table is created without it: DuckDB refuses
 -- the property on a partitioned table, and would not split its files by size
--- there anyway; the compactor takes its target from --target-size-mb. The sort
--- key is what lets a compaction concatenate a group's files in key order rather
--- than scrambling them.
+-- there anyway; the compactor takes its target from --target-size-mb, else from
+-- this property, else 512 MiB. The sort key is what lets a compaction concatenate
+-- a group's files in key order rather than scrambling them.
 --
 -- Set at CREATE TABLE: the catalog takes properties there, and ColdFront never
 -- alters them afterwards, so a table that predates its vector column keeps the

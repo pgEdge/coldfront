@@ -37,7 +37,7 @@ run and how aggressively each reclaims:
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--target-size-mb N` | 128 | Sets the compaction target file size; files below 75% of it are rewritten. The compactor refuses a value below 1. |
+| `--target-size-mb N` | 512 | Sets the compaction target file size; files below 75% of it are rewritten. Without the flag, a table that sets `write.target-file-size-bytes` uses that size. The compactor refuses a value below 1. |
 | `--expire-snapshots` | off | Expires old snapshots and, by default, deletes the files they alone pinned. |
 | `--expire-older-than D` | 168h | With `--expire-snapshots`, expires snapshots older than D; lower the value to reclaim sooner, but keep it longer than any transaction that reads the table (see below). |
 | `--expire-retain-last N` | 1 | With `--expire-snapshots`, always keeps at least the N most recent snapshots. |

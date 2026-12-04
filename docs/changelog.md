@@ -79,6 +79,9 @@ this project adheres to
   reference the files under its location. ColdFront does not set the property.
 - The compactor retries a compaction or expiry commit that the catalog
   rejects with HTTP 409 up to four times.
+- Without `--target-size-mb`, the compactor writes files of the size that the
+  table's `write.target-file-size-bytes` property sets, or 512 MiB when the
+  table does not set the property, in place of 128 MiB.
 
 ### Fixed
 
@@ -108,9 +111,9 @@ this project adheres to
   tables in the same transaction block is not supported", and both tiers
   rolled back.
 - A compaction that rewrites a data file larger than 128 MiB keeps every row
-  of the file. With a `--target-size-mb` above the default, such a compaction
-  failed with `delete data file paths must be unique` or removed rows of the
-  file without an error.
+  of the file. With a `--target-size-mb` above 128, such a compaction failed
+  with `delete data file paths must be unique` or removed rows of the file
+  without an error.
 - Two nodes could both hold the bakery for one table when their clocks
   disagreed by more than a few milliseconds. One of the two commits then
   failed with HTTP 409. A bakery ticket is the node's clock. A node could

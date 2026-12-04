@@ -285,7 +285,7 @@ func compact(t *testing.T, ctx context.Context, cat catalog.Catalog, target int6
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
-	if _, err := rewrite(ctx, tbl, plan, target); err != nil {
+	if _, err := rewrite(ctx, tbl, plan); err != nil {
 		t.Fatalf("rewrite: %v", err)
 	}
 	if tbl, err = cat.LoadTable(ctx, catalog.ToIdentifier("ns", "t")); err != nil {
@@ -472,5 +472,31 @@ func TestReadWorkers(t *testing.T) {
 	}
 	if got := readWorkers(table.CompactionTaskGroup{TotalSizeBytes: target}, target); got != 0 {
 		t.Errorf("a group within the target is read by %d workers, want 0, iceberg-go's default", got)
+	}
+}
+
+// A plan's target is --target-size-mb when given, else the table's
+// write.target-file-size-bytes, else 512 MiB.
+func TestPlanCompaction_TargetIsTheTablesUnlessGiven(t *testing.T) {
+	own := iceberg.Properties{table.WriteTargetFileSizeBytesKey: "4096"}
+	for _, tc := range []struct {
+		name        string
+		props       iceberg.Properties
+		given, want int64
+	}{
+		{"the table's property", own, 0, 4096},
+		{"no property", nil, 0, 512 << 20},
+		{"given", own, 1 << 20, 1 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _, cat := localTable(t, tc.props)
+			_, plan, err := planCompaction(ctx, cat, "ns", "t", tc.given)
+			if err != nil {
+				t.Fatalf("plan: %v", err)
+			}
+			if plan.target != tc.want {
+				t.Errorf("target = %d, want %d", plan.target, tc.want)
+			}
+		})
 	}
 }
