@@ -77,6 +77,10 @@ this project adheres to
 - The compactor's `--orphans` step refuses a table whose `gc.enabled` property
   is `false`, as `--expire-snapshots` does, because another table can
   reference the files under its location. ColdFront does not set the property.
+- The compactor retries a compaction or snapshot expiry commit that the
+  catalog rejects with HTTP 409. The compactor makes up to four retries, each
+  after a short random wait. The table property `commit.retry.num-retries`
+  sets the number of retries.
 
 ### Fixed
 
