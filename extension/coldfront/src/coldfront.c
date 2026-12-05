@@ -2465,12 +2465,13 @@ find_dml_prefix(const char *orig_sql, const char *search_unqual,
     return NULL; /* unreachable */
 }
 
-/* A GUC nest level under ISO dates and PostgreSQL's verbose intervals, so text
- * rendered inside it reads as the same value in DuckDB and in another session
- * whatever this session's DateStyle and IntervalStyle. DuckDB v1.5.4 reads the
- * verbose style whatever the signs of an interval's fields, and refuses the
- * '+' the postgres style puts before a positive field that follows a negative
- * one (pg_regress cold_render_canonical). The caller closes the level with
+/* A GUC nest level under ISO dates, PostgreSQL's verbose intervals and floats
+ * at full precision, so text rendered inside it reads as the same value in
+ * DuckDB and in another session whatever this session's DateStyle,
+ * IntervalStyle and extra_float_digits. DuckDB v1.5.4 reads the verbose style
+ * whatever the signs of an interval's fields, and refuses the '+' the postgres
+ * style puts before a positive field that follows a negative one (pg_regress
+ * cold_render_canonical). The caller closes the level with
  * AtEOXact_GUC(true, nest). */
 static int
 iso_style_nest(void)
@@ -2481,6 +2482,8 @@ iso_style_nest(void)
                              GUC_ACTION_SAVE, true, 0, false);
     (void) set_config_option("IntervalStyle", "postgres_verbose", PGC_USERSET,
                              PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+    (void) set_config_option("extra_float_digits", "3", PGC_USERSET, PGC_S_SESSION,
+                             GUC_ACTION_SAVE, true, 0, false);
     return nest;
 }
 
@@ -2661,7 +2664,7 @@ build_cold_dml(DeparseResult *dr, TieredViewInfo *info, Query *query)
  * The string reaches duckdb.raw_query (emit_cold / emit_dual), so a value
  * renders as a DuckDB literal: bytea -> from_hex(%P$L) / encode($K,'hex');
  * real[] (a vector column's view type) -> CAST(%P$L AS FLOAT[]) /
- * translate($K::text,'{}','[]'); any other array -> %P$s /
+ * translate(coldfront._canonical_text($K),'{}','[]'); any other array -> %P$s /
  * coldfront._render_cold_param($K); else %P$L /
  * coldfront._canonical_text($K), a text every reader takes as the same value
  * whatever the caller's DateStyle, IntervalStyle and extra_float_digits. With
@@ -2726,8 +2729,8 @@ cold_sql_arg(const char *cold_dml, ColdParamSet *ps, bool for_pg)
                         /* A vector column reaches this path as real[], the type the
                          * view exposes. PG spells that {1,2,3} and DuckDB's list
                          * cast takes [1,2,3], so translate rewrites the delimiters
-                         * and the template supplies the cast. */
-                        appendStringInfo(&args, ", translate($%d::text,'{}','[]')", id);
+                         * of the canonical text and the template supplies the cast. */
+                        appendStringInfo(&args, ", translate(coldfront._canonical_text($%d),'{}','[]')", id);
                     else if (!for_pg && type_is_array(t))
                         /* Any other array: coldfront._render_cold_param checks its
                          * shape and renders the DuckDB list an array column's value
@@ -3033,52 +3036,172 @@ cf_refuse_unrendered_jsonb(Query *query)
         }
 }
 
+static void
+cf_refuse_wide_numeric_array(int digits)
+{
+    ereport(ERROR,
+            (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+             errmsg("a numeric array constant needs %d digits, more than the 38 DuckDB holds", digits),
+             errdetail("DuckDB gives the elements of an array one decimal type, so it would round "
+                       "an element.")));
+}
+
 /*
- * A real[] constant of a cold write, in a form DuckDB reads. real[] is the type
- * a vector column's view exposes. PostgreSQL spells the constant {1,2,3}, and
- * DuckDB's cast from text to a list takes [1,2,3], so the constant goes as its
- * text between brackets, cast back to real[].
+ * A constant of a cold write whose PostgreSQL text DuckDB does not read, in a
+ * form DuckDB reads.
+ *
+ * PostgreSQL spells a bytea constant '\x0102ff', which DuckDB v1.5.4 reads as
+ * the byte 01 and the characters 02ff. The constant goes as text with every
+ * byte escaped, '\x01\x02\xFF', cast to bytea.
+ *
+ * PostgreSQL spells a numeric constant with no typmod '-1.23456'::numeric when
+ * it is negative or has no decimal point, and DuckDB v1.5.4 reads numeric with
+ * no typmod as DECIMAL(18,3): it rounds the value to three places, and refuses
+ * one of 16 digits or more before the point. The constant takes the narrowest
+ * typmod that holds its digits, numeric(P,S), with no digit counted for a 0
+ * before the point, so an ARRAY[...], COALESCE or VALUES that mixes it with
+ * other decimals keeps every scale. A 0 or a NULL takes numeric(1,1), which
+ * claims no digit before the point. DuckDB counts the 0 before the point of a
+ * bare literal, so it reads one of 38 decimal places as a double; such a value
+ * goes as its text cast to numeric(38,38). A value of more than 38 digits,
+ * DuckDB's widest decimal, a NaN or an infinity stays as it is.
+ *
+ * PostgreSQL spells an array constant {1,2,3}, and DuckDB's cast from text to a
+ * list takes [1,2,3]. A real[] constant, the type a vector column's view
+ * exposes, goes as its text between brackets, cast back to real[]: one literal a
+ * vector. DuckDB v1.5.4 takes 1.4 s to read 1,000 vectors of 1,024 elements
+ * written that way and 11.7 s to read them as ARRAY[...] constructors.
+ *
+ * No other array's text is exact between brackets, because PostgreSQL leaves a
+ * ] inside an element unquoted. Any other array becomes the ARRAY[...] of its
+ * elements, each a constant of the element type that this function rewrites in
+ * turn. DuckDB gives the elements of an ARRAY[...] one type, and a decimal type
+ * holds at most 38 digits, so a numeric ARRAY[...], written so or built here,
+ * whose constants need more digits before and after the point together is
+ * refused rather than rounded.
  *
  * An array the cold tier does not hold, of more than one dimension or not
  * numbered from 1, stays as it is, and DuckDB refuses its text.
+ *
+ * ctx is the ARRAY[...] whose elements this call rewrites, or NULL.
  */
 static Node *
-cf_real_array_const_mutator(Node *node, void *ctx)
+cf_cold_const_mutator(Node *node, void *ctx)
 {
     Const     *c = (Const *) node;
     ArrayType *arr;
-    char      *lit;
+    ArrayExpr *ae;
+    int16      len;
+    bool       byval;
+    char       align;
+    Datum     *vals;
+    bool      *nulls;
+    int        n;
 
     if (node == NULL)
         return NULL;
     if (IsA(node, Query))
-        return (Node *) query_tree_mutator((Query *) node, cf_real_array_const_mutator, ctx, 0);
-    if (!IsA(node, Const) || c->constisnull || c->consttype != FLOAT4ARRAYOID)
-        return expression_tree_mutator(node, cf_real_array_const_mutator, ctx);
+        return (Node *) query_tree_mutator((Query *) node, cf_cold_const_mutator, ctx, 0);
+    if (IsA(node, ArrayExpr) && ((ArrayExpr *) node)->element_typeid == NUMERICOID)
+    {
+        int       whole = 0, scale = 0;
+        ListCell *lc;
+
+        ae = (ArrayExpr *) expression_tree_mutator(node, cf_cold_const_mutator, node);
+        foreach(lc, ae->elements)
+        {
+            int32 typmod = exprTypmod(lfirst(lc)) - VARHDRSZ;
+
+            if (typmod < 0)
+                continue;
+            whole = Max(whole, (typmod >> 16) - (typmod & 0xffff));
+            scale = Max(scale, typmod & 0xffff);
+        }
+        if (whole + scale > 38)
+            cf_refuse_wide_numeric_array(whole + scale);
+        return (Node *) ae;
+    }
+    if (!IsA(node, Const) || (c->constisnull && c->consttype != NUMERICOID))
+        return expression_tree_mutator(node, cf_cold_const_mutator, ctx);
+    if (c->consttype == BYTEAOID)
+    {
+        bytea         *b = DatumGetByteaPP(c->constvalue);
+        StringInfoData s;
+
+        initStringInfo(&s);
+        for (Size i = 0; i < VARSIZE_ANY_EXHDR(b); i++)
+            appendStringInfo(&s, "\\x%02X", (unsigned char) VARDATA_ANY(b)[i]);
+        return coerce_to_target_type(NULL, cf_text_const(s.data), TEXTOID, BYTEAOID, -1,
+                                     COERCION_EXPLICIT, COERCE_EXPLICIT_CAST, -1);
+    }
+    if (c->consttype == NUMERICOID && c->consttypmod < 0)
+    {
+        const char *txt = c->constisnull ? "0" : OidOutputFunctionCall(F_NUMERIC_OUT, c->constvalue);
+        const char *digits = txt + (*txt == '-');
+        const char *dot = strchr(digits, '.');
+        int         scale = dot ? (int) strlen(dot + 1) : 0;
+        int         whole = *digits == '0' ? 0 : dot ? (int) (dot - digits) : (int) strlen(digits);
+
+        if (whole + scale == 0)
+            scale = 1;
+        if (!isdigit((unsigned char) *digits))
+            return node;
+        if (whole + scale > 38 && ctx != NULL)
+            cf_refuse_wide_numeric_array(whole + scale);
+        if (whole + scale > 38)
+            return node;
+        c->consttypmod = (((whole + scale) << 16) | scale) + VARHDRSZ;
+        if (scale < 38)
+            return node;
+        /* The inner cast is implicit, so it deparses as nothing and DuckDB sees
+         * the text cast to numeric(38,38) alone. */
+        return coerce_to_target_type(NULL,
+                                     coerce_to_target_type(NULL, cf_text_const(txt), TEXTOID,
+                                                           NUMERICOID, -1, COERCION_EXPLICIT,
+                                                           COERCE_IMPLICIT_CAST, -1),
+                                     NUMERICOID, NUMERICOID, c->consttypmod,
+                                     COERCION_EXPLICIT, COERCE_EXPLICIT_CAST, -1);
+    }
+    if (!type_is_array(c->consttype))
+        return node;
     arr = DatumGetArrayTypeP(c->constvalue);
     if (ARR_NDIM(arr) > 1 || (ARR_NDIM(arr) == 1 && ARR_LBOUND(arr)[0] != 1))
         return node;
-    lit = OidOutputFunctionCall(F_ARRAY_OUT, c->constvalue);
-    lit[0] = '[';
-    lit[strlen(lit) - 1] = ']';
-    return coerce_to_target_type(NULL, cf_text_const(lit), TEXTOID, FLOAT4ARRAYOID, -1,
-                                 COERCION_EXPLICIT, COERCE_EXPLICIT_CAST, -1);
+    if (c->consttype == FLOAT4ARRAYOID)
+    {
+        char *lit = OidOutputFunctionCall(F_ARRAY_OUT, c->constvalue);
+
+        lit[0] = '[';
+        lit[strlen(lit) - 1] = ']';
+        return coerce_to_target_type(NULL, cf_text_const(lit), TEXTOID, FLOAT4ARRAYOID, -1,
+                                     COERCION_EXPLICIT, COERCE_EXPLICIT_CAST, -1);
+    }
+    get_typlenbyvalalign(ARR_ELEMTYPE(arr), &len, &byval, &align);
+    deconstruct_array(arr, ARR_ELEMTYPE(arr), len, byval, align, &vals, &nulls, &n);
+    ae = makeNode(ArrayExpr);
+    ae->array_typeid = c->consttype;
+    ae->array_collid = c->constcollid;
+    ae->element_typeid = ARR_ELEMTYPE(arr);
+    ae->location = -1;
+    for (int i = 0; i < n; i++)
+        ae->elements = lappend(ae->elements,
+                               makeConst(ARR_ELEMTYPE(arr), c->consttypmod, c->constcollid,
+                                         len, vals[i], nulls[i], byval));
+    return cf_cold_const_mutator((Node *) ae, ctx);
 }
 
 /* The cold half of a write as DuckDB runs it: the statement with the read rewrite
  * and its refusals, which its condition and a decoupled INSERT's source need as a
- * read DuckDB runs does, and its real[] constants as DuckDB reads them. Such a
- * constant's text is written here, under extra_float_digits = 3, so it holds
- * every digit of its values whatever the session's setting. */
+ * read DuckDB runs does, and its bytea, numeric and array constants as DuckDB
+ * reads them. A real[] constant's text is written here, under iso_style_nest, so
+ * it holds every digit of its values whatever the session's extra_float_digits. */
 static Query *
 cf_cold_query(Query *query)
 {
     JsonBuilderCtx jc = { false, false };
-    int            nest = NewGUCNestLevel();
+    int            nest = iso_style_nest();
 
-    (void) set_config_option("extra_float_digits", "3", PGC_USERSET, PGC_S_SESSION,
-                             GUC_ACTION_SAVE, true, 0, false);
-    query = (Query *) cf_real_array_const_mutator(
+    query = (Query *) cf_cold_const_mutator(
         cf_json_builder_mutator((Node *) copyObject(query), &jc), NULL);
     AtEOXact_GUC(true, nest);
     return query;
@@ -5262,6 +5385,7 @@ cf_emit_cross_tier_move_path(Query *query, RangeTblEntry *rte,
     const char    *ns;
     Query         *cold;
     StringInfoData buf;
+    int            nest;
 
     cf_reject_unsupported_move(query, rte, info, ps, pc_tle, vname);
 
@@ -5272,7 +5396,10 @@ cf_emit_cross_tier_move_path(Query *query, RangeTblEntry *rte,
     if (query->resultRelation != 1)
         reject_partition_col_update(info, vname);
 
+    /* PostgreSQL parses these texts again, so they are written under
+     * iso_style_nest. */
     dpcontext  = deparse_context_for(get_rel_name(rte->relid), rte->relid);
+    nest       = iso_style_nest();
     e_text     = deparse_expression((Node *) pc_tle->expr, dpcontext, false, false);
     where_text = (query->jointree && query->jointree->quals)
                  ? deparse_expression((Node *) query->jointree->quals, dpcontext, false, false)
@@ -5282,6 +5409,7 @@ cf_emit_cross_tier_move_path(Query *query, RangeTblEntry *rte,
     cold_where = (cold->jointree && cold->jointree->quals)
                  ? deparse_expression((Node *) cold->jointree->quals, dpcontext, false, false)
                  : pstrdup("true");
+    AtEOXact_GUC(true, nest);
     ns = get_namespace_name(get_rel_namespace(rte->relid));
 
     initStringInfo(&buf);
@@ -5409,15 +5537,22 @@ find_toplevel_keyword(const char *p, const char *kw)
 }
 
 /* The end of the list element starting at `p`: its top-level comma, or the
- * parenthesis that closes the list. */
+ * parenthesis that closes the list. A comma inside an ARRAY[...] or a
+ * subscript belongs to the element. */
 static const char *
 list_element_end(const char *p)
 {
+    int brackets = 0;
+
     for (; *p; p++)
     {
         if (*p == '\'' || *p == '"' || *p == '(')
             p = skip_quoted_or_parens(p) - 1;
-        else if (*p == ',' || *p == ')')
+        else if (*p == '[')
+            brackets++;
+        else if (*p == ']')
+            brackets--;
+        else if (brackets == 0 && (*p == ',' || *p == ')'))
             return p;
     }
     return p;
@@ -7227,6 +7362,11 @@ cf_handle_copy(CfUtilityCtx *u, CopyStmt *stmt)
         more = NextCopyFrom(cstate, econtext, values, nulls);
         if (more)
         {
+            /* The reader takes the row under the session's settings, and the
+             * INSERT parses its literals again, so they are written under
+             * iso_style_nest. */
+            int nest = iso_style_nest();
+
             appendStringInfoString(&sql, n ? ", (" : "(");
             for (c = 0; c < ncols; c++)
             {
@@ -7239,6 +7379,7 @@ cf_handle_copy(CfUtilityCtx *u, CopyStmt *stmt)
                         OutputFunctionCall(&outfn[c], values[attnum[c] - 1])));
             }
             appendStringInfoChar(&sql, ')');
+            AtEOXact_GUC(true, nest);
             n++;
             processed++;
         }

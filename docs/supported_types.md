@@ -371,7 +371,8 @@ array:
   writes the array.
 - A tiered `INSERT` to the cold tier refuses the array with an error that
   names the column.
-- A bound parameter in a cold write fails with an error that names no column.
+- A bound parameter or a brace literal in a cold write fails with an error
+  that names no column.
 - A write that reads the array from a PostgreSQL table stores the array
   renumbered from 1 instead.
 
@@ -386,13 +387,17 @@ Spell the array type of a decoupled table as the element type followed by
 tiered table, because duckdb-iceberg does not add a nested column to an
 Iceberg table.
 
-A tiered `INSERT` accepts an array in any spelling, because the source of the
-statement runs in PostgreSQL. A cold `UPDATE` and a decoupled `INSERT` run in
-DuckDB, which does not read the brace literal of PostgreSQL. A `'{a,b}'`
-literal reaches DuckDB as text and fails to cast. Write the array as
-`ARRAY['a', 'b']`, or pass the array as a bound parameter. A `real[]` brace
-literal is the exception, because a `COPY` into a view writes a vector that
-way; ColdFront rewrites a `real[]` literal into a form that DuckDB reads.
+A write accepts an array as an `ARRAY[...]` constructor, as a brace literal
+such as `'{a,b}'`, or as a bound parameter. A tiered `INSERT` runs the source
+of the statement in PostgreSQL. A cold `UPDATE` and a decoupled `INSERT` run
+in DuckDB, which does not read the brace literal of PostgreSQL. ColdFront
+therefore rewrites a brace literal in such a write into a form that DuckDB
+reads. A `COPY` into a decoupled view writes every array as a brace literal,
+which ColdFront rewrites the same way. ColdFront refuses a `numeric` array
+constant, as a brace literal or `ARRAY[...]`, whose elements need more than 38
+digits together, because DuckDB would round an element to fit one decimal
+type. A `COPY` into a tiered view is a tiered
+`INSERT`, so PostgreSQL reads the brace literal.
 
 Reads through a view run in DuckDB once the table has a cold tier. The
 following array operations work in such a read:

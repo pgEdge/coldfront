@@ -21,13 +21,16 @@ tables:
   operator and function on cold or cross-tier reads and in the condition of a
   cold write, such as `||`. A hot-only read of the view runs in PostgreSQL
   with full jsonb (see [Supported Column Types](supported_types.md)).
-- A read through a view, and a cross-tier move of the partition column, run
-  their statement through pg_duckdb, which renders an interval literal in the
-  session's `IntervalStyle`. DuckDB reads the `postgres_verbose` style whatever
-  the signs of an interval's fields, and the `postgres` style unless a positive
-  field follows a negative one; it refuses the `sql_standard` and `iso_8601`
-  styles. Set `IntervalStyle` to `postgres_verbose` in a session whose reads or
-  cross-tier moves spell out such an interval.
+- DuckDB gives the values of a `COALESCE`, a `CASE`, a multi-row `VALUES` list
+  or a `UNION` one decimal type of at most 38 digits. When those values need
+  more digits before and after the point together, DuckDB rounds a value to
+  fit; ColdFront refuses only a `numeric` array constant that needs more.
+- A read through a view runs its statement through pg_duckdb, which renders an
+  interval literal in the session's `IntervalStyle`. DuckDB reads the
+  `postgres_verbose` style whatever the signs of an interval's fields, and the
+  `postgres` style unless a positive field follows a negative one; it refuses
+  the `sql_standard` and `iso_8601` styles. Set `IntervalStyle` to
+  `postgres_verbose` in a session whose reads spell out such an interval.
 - Cross-tier isolation differs from PG-native isolation. The cold tier keeps
   one Iceberg snapshot for the whole transaction, even at READ COMMITTED, so a
   commit by another session after the transaction's first cold read stays

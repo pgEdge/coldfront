@@ -123,10 +123,17 @@ this project adheres to
   clustered vector column stores its rows; the statement failed with
   `syntax error at or near "VALUE"`. A `COPY` into such a view writes that
   clause and failed the same way.
-- A `COPY` into a decoupled view loads a vector column, and a decoupled
-  `INSERT` accepts a vector written as a brace literal, such as `'{0.1,0.2}'`.
-  Those writes failed with `can't be cast to the destination type FLOAT[]`,
-  because DuckDB does not read the brace literal of PostgreSQL.
+- A cold write and a `COPY` into a decoupled view accept arrays written as
+  brace literals, such as `'{a,b}'`.
+- A `bytea` constant in a cold write stores its bytes.
+- A `real` or `double precision` value in a cold write keeps every digit under
+  any `extra_float_digits`.
+- A cross-tier move whose condition or new value spells out an interval runs
+  under `IntervalStyle = sql_standard`.
+- A `MERGE` into a tiered view checks the cutoff on the partition column when
+  its `INSERT` action writes an `ARRAY[...]` before that column.
+- A `numeric` constant in a cold write keeps every digit; a `numeric` array
+  that needs more than 38 digits is refused.
 
 ## [1.0.0-beta4] - 2026-11-17
 
