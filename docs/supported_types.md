@@ -390,7 +390,9 @@ A tiered `INSERT` accepts an array in any spelling, because the source of the
 statement runs in PostgreSQL. A cold `UPDATE` and a decoupled `INSERT` run in
 DuckDB, which does not read the brace literal of PostgreSQL. A `'{a,b}'`
 literal reaches DuckDB as text and fails to cast. Write the array as
-`ARRAY['a', 'b']`, or pass the array as a bound parameter.
+`ARRAY['a', 'b']`, or pass the array as a bound parameter. A `real[]` brace
+literal is the exception, because a `COPY` into a view writes a vector that
+way; ColdFront rewrites a `real[]` literal into a form that DuckDB reads.
 
 Reads through a view run in DuckDB once the table has a cold tier. The
 following array operations work in such a read:

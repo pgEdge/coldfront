@@ -82,6 +82,7 @@
 #include "optimizer/planner.h"
 #include "optimizer/tlist.h"
 #include "parser/analyze.h"
+#include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
 #include "parser/parse_func.h"
 #include "parser/parse_oper.h"
@@ -3032,15 +3033,55 @@ cf_refuse_unrendered_jsonb(Query *query)
         }
 }
 
+/*
+ * A real[] constant of a cold write, in a form DuckDB reads. real[] is the type
+ * a vector column's view exposes. PostgreSQL spells the constant {1,2,3}, and
+ * DuckDB's cast from text to a list takes [1,2,3], so the constant goes as its
+ * text between brackets, cast back to real[].
+ *
+ * An array the cold tier does not hold, of more than one dimension or not
+ * numbered from 1, stays as it is, and DuckDB refuses its text.
+ */
+static Node *
+cf_real_array_const_mutator(Node *node, void *ctx)
+{
+    Const     *c = (Const *) node;
+    ArrayType *arr;
+    char      *lit;
+
+    if (node == NULL)
+        return NULL;
+    if (IsA(node, Query))
+        return (Node *) query_tree_mutator((Query *) node, cf_real_array_const_mutator, ctx, 0);
+    if (!IsA(node, Const) || c->constisnull || c->consttype != FLOAT4ARRAYOID)
+        return expression_tree_mutator(node, cf_real_array_const_mutator, ctx);
+    arr = DatumGetArrayTypeP(c->constvalue);
+    if (ARR_NDIM(arr) > 1 || (ARR_NDIM(arr) == 1 && ARR_LBOUND(arr)[0] != 1))
+        return node;
+    lit = OidOutputFunctionCall(F_ARRAY_OUT, c->constvalue);
+    lit[0] = '[';
+    lit[strlen(lit) - 1] = ']';
+    return coerce_to_target_type(NULL, cf_text_const(lit), TEXTOID, FLOAT4ARRAYOID, -1,
+                                 COERCION_EXPLICIT, COERCE_EXPLICIT_CAST, -1);
+}
+
 /* The cold half of a write as DuckDB runs it: the statement with the read rewrite
  * and its refusals, which its condition and a decoupled INSERT's source need as a
- * read DuckDB runs does. */
+ * read DuckDB runs does, and its real[] constants as DuckDB reads them. Such a
+ * constant's text is written here, under extra_float_digits = 3, so it holds
+ * every digit of its values whatever the session's setting. */
 static Query *
 cf_cold_query(Query *query)
 {
     JsonBuilderCtx jc = { false, false };
+    int            nest = NewGUCNestLevel();
 
-    return (Query *) cf_json_builder_mutator((Node *) copyObject(query), &jc);
+    (void) set_config_option("extra_float_digits", "3", PGC_USERSET, PGC_S_SESSION,
+                             GUC_ACTION_SAVE, true, 0, false);
+    query = (Query *) cf_real_array_const_mutator(
+        cf_json_builder_mutator((Node *) copyObject(query), &jc), NULL);
+    AtEOXact_GUC(true, nest);
+    return query;
 }
 
 /* Deparse the cold half of a write with pg_duckdb's schema on search_path, so a
@@ -3101,7 +3142,8 @@ emit_cold(Query *query, TieredViewInfo *info, ColdParamSet *ps, bool in_plpgsql)
         char *col_list = insert_targetlist_collist(query);
         char *with_cluster = build_iceberg_only_insert_with_cluster(
             query, info,
-            fold_leading_with(&dr, skip_leading_collist(dr.rest)), col_list);
+            fold_leading_with(&dr, skip_override_clause(skip_leading_collist(dr.rest),
+                                                        query->override)), col_list);
         if (with_cluster != NULL)
             cold_dml = normalize_casts_for_duckdb(with_cluster);
     }
@@ -3964,8 +4006,9 @@ build_cold_sink_select(const char *vschema, const char *vname, const HotColumns 
 }
 
 /* The deparsed INSERT spells OVERRIDING SYSTEM VALUE or OVERRIDING USER VALUE
- * between the column list and the source; the hot INSERT restates it, so the
- * source text drops it. */
+ * between the column list and the source. The source text drops it: the hot
+ * INSERT restates it, and an Iceberg table has no identity column for it to act
+ * on, so the clustered re-emission's derived table goes without it. */
 static const char *
 skip_override_clause(const char *rest, OverridingKind override)
 {
