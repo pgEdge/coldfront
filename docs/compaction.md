@@ -87,31 +87,9 @@ credentials:
 The compactor loads the table from the Lakekeeper catalog and runs the
 requested steps, each under a bakery claim on that table:
 
-- Compaction rewrites data files below 75% of the target size, plus any file
-  with five or more delete files, bin-packing them partition by partition into
-  larger files under their partition and preserving every row (existing deletes
-  are applied). A partition, and each bin within it, needs at least five such
-  files, so a partition with fewer is left alone. Compaction also rewrites
-  each data file that has deleted rows, whatever the size of the file and the
-  number of files in its partition, and removes a position-delete file once
-  the rewrite has applied the file to every data file it names. A delete file
-  that does not record one data file of the table counts as naming every data
-  file it applies to. A query reads all of a table's position-delete files,
-  whichever partitions the query reads, so a delete file slows every query on
-  the table until a compaction removes the file. When the table property
-  `coldfront.sort-key` names a column, the compactor sorts each group on that
-  column as it rewrites the group. The compactor sorts a group in memory, so
-  the compactor does not rewrite a data file of such a table for its deleted
-  rows alone, and the data file keeps its delete files until the size rule or
-  the five-delete-file rule selects it. If the column does not exist, the
-  compactor skips with a `NOT compacted` warning and the other steps still
-  run. iceberg-go scopes each position-delete file to its own partition.
-  duckdb-iceberg on DuckDB 1.5 writes no `referenced_data_file` for a delete
-  file, so iceberg-go attaches it to every data file of its partition. The
-  compactor reads the data file that a delete file names from the `file_path`
-  bounds that duckdb-iceberg records for the delete file. duckdb-iceberg's
-  DuckDB 2.0 line writes `referenced_data_file`, which ties each delete file to
-  the one data file it names.
+- Compaction rewrites data files into larger files and removes the delete
+  files that the rewrite has applied. The following sections describe the
+  files that compaction selects.
 - Snapshot expiry is age-driven: it drops snapshots older than
   `--expire-older-than` (always keeping the current snapshot and at least
   `--expire-retain-last`) and, by default, deletes the data and manifest files
@@ -138,3 +116,54 @@ releases it when its PostgreSQL transaction commits, so its commit cannot
 interleave with a cold write's commit to the same table. Snapshot maintenance
 is the engine's job, not the catalog's: Lakekeeper does no Iceberg snapshot or
 orphan maintenance.
+
+### Selecting the Files to Compact
+
+The compactor selects data files one partition at a time. On a table without
+a sort key, the compactor rewrites:
+
+- the data files below 75 percent of the target size, in groups of at least
+  five files whose combined size fits within the target size.
+- each data file with deleted rows, whatever the size of the file.
+
+The compactor packs the selected files of a partition into files of the
+target size. The new files hold every row of the old files except the deleted
+rows.
+
+### Removing Delete Files
+
+A query reads every position-delete file of a table, whichever partitions the
+query reads. Each delete file therefore slows every query on the table. The
+compactor removes a position-delete file once the compactor has rewritten
+every data file that the delete file applies to.
+
+### Compacting a Sorted Table
+
+The table property `coldfront.sort-key` names the integer column that orders
+the data files of a table. ColdFront sets this property to the cluster column
+when ColdFront creates the Iceberg table of a clustered vector table; see
+[Layout](architecture_vectors.md#layout) for details.
+
+On a table with a sort key, the compactor combines the small data files that
+the first rule in
+[Selecting the Files to Compact](#selecting-the-files-to-compact) selects, and
+sorts the rows of each new file on the sort column. Writes add data that is out
+of sort order, and deletes add deleted rows. When the two together reach the
+target size or half of the partition's undeleted data, whichever is smaller,
+the compactor rewrites the whole partition in sort order. The rewritten files
+hold consecutive ranges of the sort column, so a search reads little beyond the
+values that the search needs.
+
+The compactor rewrites a partition one range of values at a time, so the
+rewrite holds about one range in memory rather than the whole partition. Each
+range takes several times its stored size in memory; on a host with little
+memory, lower `--target-size-mb`, which narrows the ranges.
+`coldfront.vector_train` writes the rows that it assigns in no particular
+order, and the compactor reads such a file once for each range. The compaction
+that follows the training of a large table therefore takes much longer than
+other compactions.
+
+A data file keeps its delete files until a rewrite selects the data file. If
+the table has no integer column with the name that the property gives, the
+compactor skips compaction. The compactor then logs a `NOT compacted` warning
+and runs the other requested steps.

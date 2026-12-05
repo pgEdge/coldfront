@@ -407,9 +407,11 @@ compactor as you already do.
 
 On a clustered table, compaction does more than consolidate. Each batch write
 leaves a file sorted within itself, and a search has to look in every one of
-them; compaction merges them on the sort column, one ordered run per
-size-bounded merge group, so the number of places a search looks is set by data
-volume rather than by write count. There is nothing to configure: the table
+them. Compaction rewrites each partition that has small or overlapping files
+and writes its rows in cluster order, so each file holds a narrow range of
+clusters and a search reads little beyond the clusters that the search probes.
+Each such compaction rewrites the whole partition; schedule the compactor with
+the size of the partition in mind. There is nothing to configure: the table
 records its own sort column at creation and the compactor reads it.
 
 ## Limits Worth Knowing
