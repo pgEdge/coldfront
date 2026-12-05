@@ -46,6 +46,10 @@ func TestSortField(t *testing.T) {
 		// A key naming a column that is not there is a misconfiguration, and
 		// rewriting anyway would scramble the layout it was meant to protect.
 		{name: "unknown column errors", props: iceberg.Properties{sortKeyProp: "nope"}, wantErr: true},
+		// The bands divide the range of an int column; on any other column a
+		// rewrite would hold the whole partition in one band.
+		{name: "a long column errors", props: iceberg.Properties{sortKeyProp: "id"}, wantErr: true},
+		{name: "a string column errors", props: iceberg.Properties{sortKeyProp: "label"}, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -233,11 +237,11 @@ func planFiles(t *testing.T, ctx context.Context, tbl *table.Table) []table.File
 	return tasks
 }
 
-// commitDeleteFile commits a position-delete file for row pos of a data file the
+// commitDeleteFile commits a position-delete file for rows pos of a data file the
 // way duckdb-iceberg 5edc45f0 does: with no referenced_data_file and the data
 // file's path as its file_path bounds under filePathBoundID, so PlanFiles
 // attaches it to every data file of its partition.
-func commitDeleteFile(t *testing.T, ctx context.Context, tbl *table.Table, dataFilePath string, pos int64) *table.Table {
+func commitDeleteFile(t *testing.T, ctx context.Context, tbl *table.Table, dataFilePath string, pos ...int64) *table.Table {
 	t.Helper()
 	check := func(err error) {
 		t.Helper()
@@ -249,8 +253,10 @@ func commitDeleteFile(t *testing.T, ctx context.Context, tbl *table.Table, dataF
 	check(err)
 	bld := array.NewRecordBuilder(memory.DefaultAllocator, sc)
 	defer bld.Release()
-	bld.Field(0).(*array.StringBuilder).Append(dataFilePath)
-	bld.Field(1).(*array.Int64Builder).Append(pos)
+	for _, p := range pos {
+		bld.Field(0).(*array.StringBuilder).Append(dataFilePath)
+		bld.Field(1).(*array.Int64Builder).Append(p)
+	}
 	rec := bld.NewRecordBatch()
 	defer rec.Release()
 	at := array.NewTableFromRecords(sc, []arrow.RecordBatch{rec})
@@ -263,7 +269,7 @@ func commitDeleteFile(t *testing.T, ctx context.Context, tbl *table.Table, dataF
 	path := fmt.Sprintf("%s/data/deletes-%d.parquet", tbl.Location(), len(tbl.Metadata().Snapshots()))
 	check(fs.(iceio.WriteFileIO).WriteFile(ctx, path, buf.Bytes()))
 	b, err := iceberg.NewDataFileBuilder(tbl.Spec(), iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile,
-		nil, nil, nil, 1, int64(buf.Len()))
+		nil, nil, nil, int64(len(pos)), int64(buf.Len()))
 	check(err)
 	b.LowerBoundValues(map[int][]byte{filePathBoundID: []byte(dataFilePath)}).
 		UpperBoundValues(map[int][]byte{filePathBoundID: []byte(dataFilePath)})
@@ -285,7 +291,7 @@ func compact(t *testing.T, ctx context.Context, cat catalog.Catalog, target int6
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
-	if _, err := rewrite(ctx, tbl, plan, target); err != nil {
+	if _, err := rewrite(ctx, tbl, plan); err != nil {
 		t.Fatalf("rewrite: %v", err)
 	}
 	if tbl, err = cat.LoadTable(ctx, catalog.ToIdentifier("ns", "t")); err != nil {
@@ -435,11 +441,15 @@ func TestCompaction_KeepsEveryRowOfASplitFile(t *testing.T) {
 	}
 }
 
-// A sorted table's groups are merged in memory, so the size planner alone picks
-// its files: a file that a delete file names stays, and so does the delete file.
-func TestCompaction_SortedTableLeavesANamedFileToTheSizePlanner(t *testing.T) {
+// A sorted table's partition is not rewritten for one deleted row of a hundred:
+// the file that the delete file names stays, and so does the delete file.
+func TestCompaction_SortedTableLeavesAFewDeletedRows(t *testing.T) {
 	ctx, tbl, cat := localTable(t, iceberg.Properties{sortKeyProp: "list"})
-	tbl = appendRun(t, ctx, tbl, []int64{1, 2}, []int32{10, 20})
+	ids, lists := make([]int64, 100), make([]int32, 100)
+	for i := range ids {
+		ids[i], lists[i] = int64(i), int32(i)
+	}
+	tbl = appendRun(t, ctx, tbl, ids, lists)
 	commitDeleteFile(t, ctx, tbl, planFiles(t, ctx, tbl)[0].File.FilePath(), 0)
 
 	_, plan, err := planCompaction(ctx, cat, "ns", "t", 128<<20)
@@ -448,6 +458,123 @@ func TestCompaction_SortedTableLeavesANamedFileToTheSizePlanner(t *testing.T) {
 	}
 	if len(plan.groups) != 0 || len(plan.keep) != 1 {
 		t.Errorf("%d groups, %d delete files kept, want no group and the delete file kept", len(plan.groups), len(plan.keep))
+	}
+}
+
+// A freshly trained partition: vector_train rewrites every row of a file with no
+// cluster into a new file and deletes the old rows. The deleted rows reach half
+// the partition, so the partition is rewritten whole, and the old file and its
+// delete file go. The bands are sized by the undeleted data, so at a target of
+// the new file's size the rewrite is one band.
+func TestCompaction_SortedTableRewritesAPartitionOfDeletedRows(t *testing.T) {
+	ctx, tbl, cat := localTable(t, iceberg.Properties{sortKeyProp: "list"})
+	ids, unassigned, lists, pos := make([]int64, 40), make([]int32, 40), make([]int32, 40), make([]int64, 40)
+	for i := range ids {
+		ids[i], unassigned[i], lists[i], pos[i] = int64(i), -1, int32(i), int64(i)
+	}
+	tbl = appendRun(t, ctx, tbl, ids, unassigned)
+	old := addedFile(t, ctx, tbl)
+	tbl = appendRun(t, ctx, tbl, ids, lists)
+	tbl = commitDeleteFile(t, ctx, tbl, old, pos...)
+	g := groupsFor(t, ctx, tbl)[0]
+	field, _ := tbl.Schema().FindFieldByName("list")
+	var target int64
+	for _, task := range g.Tasks {
+		if task.File.FilePath() != old {
+			target = task.File.FileSizeBytes()
+		}
+	}
+	if got := len(bands(g, field, target)); got != 1 {
+		t.Errorf("%d bands for one target of undeleted data, want 1", got)
+	}
+
+	plan, rows := compact(t, ctx, cat, target)
+
+	if len(plan.groups) != 1 || len(plan.groups[0].Tasks) != 2 {
+		t.Errorf("groups = %v, want both files in one group", plan.groups)
+	}
+	if !slices.Equal(rows, lists) {
+		t.Errorf("rows after the rewrite = %v, want %v", rows, lists)
+	}
+}
+
+// orderedPartition appends four files of 4,000 rows whose list ranges are 0-9,
+// 10-19, 20-29 and 30-39, one ordered run as a rewrite leaves a partition, and
+// returns a target of 4/3 of the smallest file's size, at which the size
+// planner finds none of them small.
+func orderedPartition(t *testing.T, ctx context.Context, tbl *table.Table) (*table.Table, int64) {
+	t.Helper()
+	for run := range 4 {
+		ids, lists := make([]int64, 4000), make([]int32, 4000)
+		for i := range ids {
+			ids[i], lists[i] = int64(run*4000+i), int32(run*10+i/400)
+		}
+		tbl = appendRun(t, ctx, tbl, ids, lists)
+	}
+	var sizes []int64
+	for _, task := range planFiles(t, ctx, tbl) {
+		sizes = append(sizes, task.File.FileSizeBytes())
+	}
+	return tbl, slices.Min(sizes) * 4 / 3
+}
+
+// A partition of a sorted table is rewritten whole once the data outside its
+// longest ordered run reaches the target size or half the partition. Below
+// that, files that span every list value wait, and five small ones are packed
+// together, as on a table without a sort key.
+func TestCompaction_SortedTableRewritesAPartitionOnceEnoughIsOutOfOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		rows, files int // the files that span every list value, and the rows of each
+		want        int // the files of the plan's one group, or 0 for no group
+	}{
+		{"two small files wait", 40, 2, 0},
+		{"five small files are packed together", 40, 5, 5},
+		{"two large files rewrite the partition", 4000, 2, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, tbl, cat := localTable(t, iceberg.Properties{sortKeyProp: "list"})
+			tbl, target := orderedPartition(t, ctx, tbl)
+			ids, lists := make([]int64, tc.rows), make([]int32, tc.rows)
+			for f := range tc.files {
+				for i := range ids {
+					ids[i], lists[i] = int64(100_000+f*tc.rows+i), int32(i%40)
+				}
+				tbl = appendRun(t, ctx, tbl, ids, lists)
+			}
+			var sizes []int64
+			for _, task := range planFiles(t, ctx, tbl) {
+				sizes = append(sizes, task.File.FileSizeBytes())
+			}
+			if small := slices.Min(sizes); tc.rows == 40 && 5*small >= target {
+				t.Fatalf("five small files of %d bytes reach the %d-byte target", small, target)
+			}
+
+			_, plan, err := planCompaction(ctx, cat, "ns", "t", target)
+			if err != nil {
+				t.Fatalf("plan: %v", err)
+			}
+			if tc.want == 0 {
+				if len(plan.groups) != 0 {
+					t.Errorf("groups = %v, want none", plan.groups)
+				}
+				return
+			}
+			if len(plan.groups) != 1 || len(plan.groups[0].Tasks) != tc.want {
+				t.Fatalf("groups = %v, want one group of %d files", plan.groups, tc.want)
+			}
+			_, rows := compact(t, ctx, cat, target)
+			if want := 16000 + tc.rows*tc.files; len(rows) != want {
+				t.Errorf("%d rows after the rewrite, want %d", len(rows), want)
+			}
+			_, again, err := planCompaction(ctx, cat, "ns", "t", target)
+			if err != nil {
+				t.Fatalf("plan: %v", err)
+			}
+			if len(again.groups) != 0 {
+				t.Errorf("%d groups in the next plan, want none", len(again.groups))
+			}
+		})
 	}
 }
 
@@ -472,5 +599,56 @@ func TestReadWorkers(t *testing.T) {
 	}
 	if got := readWorkers(table.CompactionTaskGroup{TotalSizeBytes: target}, target); got != 0 {
 		t.Errorf("a group within the target is read by %d workers, want 0, iceberg-go's default", got)
+	}
+}
+
+// A plan's target is --target-size-mb when given, else the table's
+// write.target-file-size-bytes, else 512 MiB.
+func TestPlanCompaction_TargetIsTheTablesUnlessGiven(t *testing.T) {
+	own := iceberg.Properties{table.WriteTargetFileSizeBytesKey: "4096"}
+	for _, tc := range []struct {
+		name        string
+		props       iceberg.Properties
+		given, want int64
+	}{
+		{"the table's property", own, 0, 4096},
+		{"no property", nil, 0, 512 << 20},
+		{"given", own, 1 << 20, 1 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _, cat := localTable(t, tc.props)
+			_, plan, err := planCompaction(ctx, cat, "ns", "t", tc.given)
+			if err != nil {
+				t.Fatalf("plan: %v", err)
+			}
+			if plan.target != tc.want {
+				t.Errorf("target = %d, want %d", plan.target, tc.want)
+			}
+		})
+	}
+}
+
+// A sorted partition whose files overlap and carry a position-delete file is
+// rewritten band by band with the deleted row left out, and the delete file is
+// dropped. Every row has its own list value, the first file's even and the
+// second's odd, so the rows left show which file the delete applied to.
+func TestCompaction_SortedRewriteAppliesDeletes(t *testing.T) {
+	ctx, tbl, cat := localTable(t, iceberg.Properties{sortKeyProp: "list"})
+	ids, lists := make([]int64, 40), make([]int32, 40)
+	for i := range ids {
+		ids[i], lists[i] = int64(i), int32(i%20*2+i/20)
+	}
+	tbl = appendRun(t, ctx, tbl, ids[:20], lists[:20])
+	first := addedFile(t, ctx, tbl)
+	tbl = appendRun(t, ctx, tbl, ids[20:], lists[20:])
+	target := planFiles(t, ctx, tbl)[0].File.FileSizeBytes()
+	commitDeleteFile(t, ctx, tbl, first, 3)
+
+	_, rows := compact(t, ctx, cat, target)
+
+	want := slices.Delete(slices.Clone(lists), 3, 4)
+	slices.Sort(want)
+	if !slices.Equal(rows, want) {
+		t.Errorf("rows after the rewrite = %v, want %v", rows, want)
 	}
 }
