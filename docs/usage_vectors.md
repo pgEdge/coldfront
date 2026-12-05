@@ -407,12 +407,28 @@ compactor as you already do.
 
 On a clustered table, compaction does more than consolidate. Each batch write
 leaves a file sorted within itself, and a search has to look in every one of
-them. Compaction rewrites each partition that has small or overlapping files
-and writes its rows in cluster order, so each file holds a narrow range of
-clusters and a search reads little beyond the clusters that the search probes.
-Each such compaction rewrites the whole partition; schedule the compactor with
-the size of the partition in mind. There is nothing to configure: the table
-records its own sort column at creation and the compactor reads it.
+them. Compaction rewrites the files in cluster order, so a search reads little
+beyond the clusters that the search probes. There is nothing to configure: the
+table records its own sort column at creation and the compactor reads it.
+
+## Loading a Large Embedding Set
+
+Train a clustered table on a first part of its data, and then load the rest.
+ColdFront assigns a cluster to each row that a later load writes, so the table
+needs no second training. Training a fully loaded table takes much longer.
+
+The following steps load a large set of embeddings into a decoupled table:
+
+1. Create the table, as [Creating a Table](#creating-a-table) describes.
+2. Load a first part of the rows with `COPY` or `INSERT`; choose at least
+   20,000 rows that represent the whole data set.
+3. Configure and train the column, as [Clustering](#clustering) describes.
+4. Load the remaining rows with `COPY` or `INSERT`.
+5. Run the compactor, as [Compaction](#compaction) describes.
+
+Searches return correct results after each step, and run faster after the
+compaction. On a tiered table, train the column after the archiver has moved
+a first part of the rows to the cold tier.
 
 ## Limits Worth Knowing
 
