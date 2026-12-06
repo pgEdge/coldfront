@@ -137,7 +137,7 @@ jobs:
             - name: Vet
               run: go vet ./...
             - name: Run GoReleaser
-              uses: goreleaser/goreleaser-action@3d82dc1587053cd8272fa3801faaebfc2e8a12ac # v7
+              uses: goreleaser/goreleaser-action@c4e3de1760053f3a99790afe6117f5999db5d89d # v7
               with:
                   distribution: goreleaser
                   version: "~> v2"
