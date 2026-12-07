@@ -8,12 +8,6 @@ queries every table as an ordinary PostgreSQL relation, with standard
 `SELECT`, `INSERT`, `UPDATE`, and `DELETE`, and `MERGE` on PostgreSQL 17 and
 later.
 
-!!! warning "Beta software"
-
-    ColdFront is beta software under active development. Do not use it in
-    production. Interfaces, on-disk formats, and behavior may change without
-    notice, and data loss is possible.
-
 ColdFront provides three operating modes:
 
 - Tiered mode keeps recent data in native PostgreSQL partitions and archives

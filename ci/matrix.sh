@@ -17,7 +17,7 @@
 #                          yet are listed as PENDING with the reason — never
 #                          skipped silently — so coverage is always explicit.
 #
-# Matrix dimensions (beta target):
+# Matrix dimensions:
 #   PG major : 16 · 17 · 18
 #   topology : vanilla (single node) · mesh (3-node Spock)
 #   mode     : tiered (hot PG + cold Iceberg) · decoupled (all-Iceberg)

@@ -3,10 +3,6 @@ cwd: ../../
 ---
 # Exploring ColdFront
 
-> **Beta software** - ColdFront is beta software under active development. Do
-> not use it in production. Interfaces, on-disk formats, and behavior may
-> change without notice, and data loss is possible.
-
 The walkthroughs in this section are self-contained, step-by-step tours of
 ColdFront's operating modes that run in Docker containers deployed with the
 Compose files stored in the ColdFront repository. Each walkthrough deploys the
