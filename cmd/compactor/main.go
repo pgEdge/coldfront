@@ -185,6 +185,14 @@ func newClaimer(ctx context.Context, dsn, icebergRef string) (claim func(func() 
 	}
 }
 
+// sizeText prints a size in MiB, or in bytes when it is below 1 MiB.
+func sizeText(n int64) string {
+	if n < 1<<20 {
+		return fmt.Sprintf("%d bytes", n)
+	}
+	return fmt.Sprintf("%d MiB", n>>20)
+}
+
 // doCompaction plans + (unless dry-run) rewrites the planned files under one claim.
 // Detection self-gates: an empty plan is a clean no-op.
 func doCompaction(ctx context.Context, cat *rest.Catalog, ns, tableName string, o runOpts) error {
@@ -212,8 +220,10 @@ func doCompaction(ctx context.Context, cat *rest.Catalog, ns, tableName string, 
 		files += len(g.Tasks)
 		in += g.TotalSizeBytes
 	}
-	fmt.Fprintf(os.Stderr, "compactor: %s.%s — %d group(s), %d of %d files to rewrite (%d MiB in)\n",
-		ns, tableName, len(plan.groups), files, plan.plan.TotalInputFiles, in>>20)
+	fmt.Fprintf(os.Stderr, "compactor: %s.%s — %d group(s), %d of %d files to rewrite (%d MiB in), "+
+		"target %s from %s, %d partition(s) rewritten whole\n",
+		ns, tableName, len(plan.groups), files, plan.plan.TotalInputFiles, in>>20,
+		sizeText(plan.target), plan.targetFrom, plan.whole)
 	if o.dryRun {
 		return nil
 	}

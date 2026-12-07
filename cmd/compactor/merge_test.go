@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"maps"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -14,6 +15,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/hadoop"
+	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 )
 
@@ -344,6 +346,85 @@ func TestRewriteSorted_WritesTheBandsInKeyOrder(t *testing.T) {
 	if int(at.NumRows()) != len(want) || !maps.Equal(got, want) {
 		t.Fatalf("%d rows after the rewrite with %d distinct ids, want each of the %d rows once with its list",
 			at.NumRows(), len(got), len(want))
+	}
+}
+
+// countingIO counts the opens of each file through the IO it wraps.
+type countingIO struct {
+	iceio.WriteFileIO
+	mu    sync.Mutex
+	opens map[string]int
+}
+
+func (c *countingIO) Open(ctx context.Context, name string) (iceio.File, error) {
+	c.mu.Lock()
+	c.opens[name]++
+	c.mu.Unlock()
+	return c.WriteFileIO.Open(ctx, name)
+}
+
+func TestRewriteBands_OpensAFileOnlyForTheBandsItsKeysCanFallIn(t *testing.T) {
+	// A partition rewritten in four bands of ten keys: four files that each hold
+	// one band, as an ordered partition does, a file whose keys are all NULL, a
+	// file with a key in the second band and a NULL key, a file whose highest
+	// key is the first key of the third band, and a file written without key
+	// bounds, which could hold keys of any band. Every open is a
+	// request to the object store, so a band opens only the files that can hold
+	// its keys, and the read of the NULL keys only the files that record one.
+	ctx, tbl, _ := localTable(t, iceberg.Properties{sortKeyProp: "list"})
+	want := map[int64]int{} // a file's lowest id: the opens it needs
+	for band := range int32(4) {
+		var ids []int64
+		var lists []int32
+		for list := band * 10; list < band*10+10; list++ {
+			ids, lists = append(ids, int64(list)), append(lists, list)
+		}
+		tbl = appendRun(t, ctx, tbl, ids, lists)
+		want[int64(band*10)] = 1
+	}
+	tbl = appendRun(t, ctx, tbl, []int64{100, 101}, []int32{-1, -1})
+	want[100] = 1
+	tbl = appendRun(t, ctx, tbl, []int64{102, 103}, []int32{15, -1})
+	want[102] = 2
+	tbl = appendRun(t, ctx, tbl, []int64{104, 105}, []int32{12, 20})
+	want[104] = 2
+	txn := tbl.NewTransaction()
+	if err := txn.SetProperties(iceberg.Properties{table.MetricsModeColumnConfPrefix + ".list": "counts"}); err != nil {
+		t.Fatalf("set metrics mode: %v", err)
+	}
+	tbl, err := txn.Commit(ctx)
+	if err != nil {
+		t.Fatalf("commit metrics mode: %v", err)
+	}
+	tbl = appendRun(t, ctx, tbl, []int64{200, 201}, []int32{25, 34})
+	want[200] = 4
+
+	groups := groupsFor(t, ctx, tbl)
+	field, _ := tbl.Schema().FindFieldByName("list")
+	fsys, err := tbl.FS(ctx)
+	if err != nil {
+		t.Fatalf("table IO: %v", err)
+	}
+	counter := &countingIO{WriteFileIO: fsys.(iceio.WriteFileIO), opens: map[string]int{}}
+	counted := table.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(),
+		func(context.Context) (iceio.IO, error) { return counter, nil }, nil)
+
+	res, err := rewriteBands(ctx, counted, groups[0], field, (groups[0].TotalSizeBytes+3)/4)
+	if err != nil {
+		t.Fatalf("rewrite bands: %v", err)
+	}
+	var rows int64
+	for _, f := range res.NewDataFiles {
+		rows += f.Count()
+	}
+	if rows != 48 {
+		t.Errorf("the rewrite wrote %d rows, want all 48", rows)
+	}
+	for _, task := range groups[0].Tasks {
+		lowest := int64(binary.LittleEndian.Uint64(task.File.LowerBoundValues()[1]))
+		if got := counter.opens[task.File.FilePath()]; got != want[lowest] {
+			t.Errorf("the file with ids from %d was opened %d times, want %d", lowest, got, want[lowest])
+		}
 	}
 }
 

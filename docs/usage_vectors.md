@@ -142,8 +142,10 @@ the row to a cluster in the same statement, on every write path.
 
 Compact afterwards. The assignment leaves a delete marker per rewritten row and
 those rows in rewrite order; compaction is what puts them in cluster order and
-clears the markers. Without compaction the rows are assigned but a search still
-reads more of the table than it needs to.
+clears the markers, once they reach the
+[threshold](compaction.md#compacting-a-sorted-table) for rewriting the
+partition. Without compaction the rows are assigned but a search still reads
+more of the table than it needs to.
 
 The following table describes the parameters of `vector_train`:
 

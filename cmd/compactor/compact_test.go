@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -518,8 +519,54 @@ func orderedPartition(t *testing.T, ctx context.Context, tbl *table.Table) (*tab
 	return tbl, slices.Min(sizes) * 4 / 3
 }
 
-// A partition of a sorted table is rewritten whole once the data outside its
-// longest ordered run reaches the target size or half the partition. Below
+// A partition is rewritten whole once the data outside its longest ordered run
+// reaches half the partition when that is below the target, and otherwise the
+// target or a tenth of the partition, whichever is larger. Each case is an
+// ordered run of files of one target each, or of one smaller file, holding ten
+// keys apiece, and one file that spans every key, out of order with all of them.
+func TestRewriteWhole(t *testing.T) {
+	const target = 100
+	field := iceberg.NestedField{ID: 2, Name: "list", Type: iceberg.PrimitiveTypes.Int32}
+	task := func(n int, lo, hi int32, size int64) table.FileScanTask {
+		b, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+			fmt.Sprintf("s3://b/t/data/%d.parquet", n), iceberg.ParquetFile, nil, nil, nil, 10, size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.LowerBoundValues(map[int][]byte{2: binary.LittleEndian.AppendUint32(nil, uint32(lo))}).
+			UpperBoundValues(map[int][]byte{2: binary.LittleEndian.AppendUint32(nil, uint32(hi))})
+		return table.FileScanTask{File: b.Build()}
+	}
+	for _, tc := range []struct {
+		name         string
+		ordered      int   // the bytes of the ordered run
+		outOfOrder   int64 // the bytes of the file that spans every key
+		rewriteWhole bool
+	}{
+		{"half of a partition below twice the target", 60, 60, true},
+		{"less than half of a partition below twice the target", 60, 50, false},
+		{"the target in a partition of four targets", 300, 100, true},
+		{"less than the target in a partition of four targets", 300, 90, false},
+		{"a tenth of a partition of twenty targets", 1800, 200, true},
+		{"one and a half targets in a partition of twenty targets", 1800, 150, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var g table.CompactionTaskGroup
+			files := max(tc.ordered/target, 1)
+			for i := range files {
+				g.Tasks = append(g.Tasks, task(i, int32(i*10), int32(i*10+9), int64(tc.ordered/files)))
+			}
+			g.Tasks = append(g.Tasks, task(files, 0, int32(files*10-1), tc.outOfOrder))
+			if got := rewriteWhole(g, field, target); got != tc.rewriteWhole {
+				t.Errorf("rewriteWhole = %v, want %v", got, tc.rewriteWhole)
+			}
+		})
+	}
+}
+
+// A partition of a sorted table smaller than ten targets is rewritten whole
+// once the data outside its longest ordered run reaches the target size or half
+// the partition (see TestRewriteWhole). Below
 // that, files that span every list value wait, and five small ones are packed
 // together, as on a table without a sort key.
 func TestCompaction_SortedTableRewritesAPartitionOnceEnoughIsOutOfOrder(t *testing.T) {
@@ -527,10 +574,11 @@ func TestCompaction_SortedTableRewritesAPartitionOnceEnoughIsOutOfOrder(t *testi
 		name        string
 		rows, files int // the files that span every list value, and the rows of each
 		want        int // the files of the plan's one group, or 0 for no group
+		whole       int // the partitions the plan rewrites whole
 	}{
-		{"two small files wait", 40, 2, 0},
-		{"five small files are packed together", 40, 5, 5},
-		{"two large files rewrite the partition", 4000, 2, 6},
+		{"two small files wait", 40, 2, 0, 0},
+		{"five small files are packed together", 40, 5, 5, 0},
+		{"two large files rewrite the partition", 4000, 2, 6, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, tbl, cat := localTable(t, iceberg.Properties{sortKeyProp: "list"})
@@ -553,6 +601,9 @@ func TestCompaction_SortedTableRewritesAPartitionOnceEnoughIsOutOfOrder(t *testi
 			_, plan, err := planCompaction(ctx, cat, "ns", "t", target)
 			if err != nil {
 				t.Fatalf("plan: %v", err)
+			}
+			if plan.whole != tc.whole {
+				t.Errorf("the plan rewrites %d partitions whole, want %d", plan.whole, tc.whole)
 			}
 			if tc.want == 0 {
 				if len(plan.groups) != 0 {
@@ -603,17 +654,18 @@ func TestReadWorkers(t *testing.T) {
 }
 
 // A plan's target is --target-size-mb when given, else the table's
-// write.target-file-size-bytes, else 512 MiB.
+// write.target-file-size-bytes, else 512 MiB, and the plan names which.
 func TestPlanCompaction_TargetIsTheTablesUnlessGiven(t *testing.T) {
 	own := iceberg.Properties{table.WriteTargetFileSizeBytesKey: "4096"}
 	for _, tc := range []struct {
 		name        string
 		props       iceberg.Properties
 		given, want int64
+		from        string
 	}{
-		{"the table's property", own, 0, 4096},
-		{"no property", nil, 0, 512 << 20},
-		{"given", own, 1 << 20, 1 << 20},
+		{"the table's property", own, 0, 4096, "write.target-file-size-bytes"},
+		{"no property", nil, 0, 512 << 20, "iceberg-go's default"},
+		{"given", own, 1 << 20, 1 << 20, "--target-size-mb"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, _, cat := localTable(t, tc.props)
@@ -621,8 +673,32 @@ func TestPlanCompaction_TargetIsTheTablesUnlessGiven(t *testing.T) {
 			if err != nil {
 				t.Fatalf("plan: %v", err)
 			}
-			if plan.target != tc.want {
-				t.Errorf("target = %d, want %d", plan.target, tc.want)
+			if plan.target != tc.want || plan.targetFrom != tc.from {
+				t.Errorf("target = %d from %s, want %d from %s", plan.target, plan.targetFrom, tc.want, tc.from)
+			}
+		})
+	}
+}
+
+// The target is the size given, else the table's write.target-file-size-bytes
+// when it reads as a number, else iceberg-go's 512 MiB default, each named by
+// what set it.
+func TestTargetOf(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		given int64
+		props iceberg.Properties
+		want  int64
+		from  string
+	}{
+		{"given", 1 << 20, iceberg.Properties{table.WriteTargetFileSizeBytesKey: "4096"}, 1 << 20, "--target-size-mb"},
+		{"the table's property", 0, iceberg.Properties{table.WriteTargetFileSizeBytesKey: "4096"}, 4096, "write.target-file-size-bytes"},
+		{"a property that is not a number", 0, iceberg.Properties{table.WriteTargetFileSizeBytesKey: "4k"}, 512 << 20, "iceberg-go's default"},
+		{"no property", 0, nil, 512 << 20, "iceberg-go's default"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, from := targetOf(tc.given, tc.props); got != tc.want || from != tc.from {
+				t.Errorf("targetOf = %d from %s, want %d from %s", got, from, tc.want, tc.from)
 			}
 		})
 	}

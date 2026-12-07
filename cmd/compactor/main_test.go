@@ -95,3 +95,13 @@ func TestCheckFlags_RefusesValuesTheCompactorCannotHonour(t *testing.T) {
 		})
 	}
 }
+
+// The plan line prints a target below 1 MiB in bytes, so a small
+// write.target-file-size-bytes does not print as 0 MiB.
+func TestSizeText(t *testing.T) {
+	for n, want := range map[int64]string{4096: "4096 bytes", 1 << 20: "1 MiB", 512 << 20: "512 MiB"} {
+		if got := sizeText(n); got != want {
+			t.Errorf("sizeText(%d) = %q, want %q", n, got, want)
+		}
+	}
+}

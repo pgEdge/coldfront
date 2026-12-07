@@ -386,17 +386,23 @@ reads at least one row group per sorted run, so bounding file count without
 merging the runs bounds the wrong thing.
 
 The compactor rewrites a partition whole when the live data outside its longest
-sorted run, together with its deleted rows, reaches the target size or half the
-partition's live data, whichever is smaller. The longest sorted run is the
-largest set of files whose cluster ranges share at most a boundary value.
-Below that threshold, the size planner's groups of small files are rewritten
-on their own, each in cluster order. A rewritten partition is one run with no
-deleted row, so the next pass leaves it alone until writes and deletes reach
-the threshold again. Each whole rewrite writes the whole partition, and each
-band's scan reads the row groups whose statistics overlap the band: a file of
-the sorted run is read about once in all, and a file whose rows span the whole
-range, such as a training's output, once per band. In a large partition a
-whole rewrite comes once per target size of new or deleted data.
+sorted run, together with its deleted rows, reaches a threshold: half the
+partition's live data when that is below the target size, and otherwise the
+target size or a tenth of the live data, whichever is larger. The longest
+sorted run is the largest set of files whose cluster ranges share at most a
+boundary value. Below that threshold, the size planner's groups of small files
+are rewritten on their own, each in cluster order. A rewritten partition is one
+run with no deleted row, so the next pass leaves it alone until writes and
+deletes reach the threshold again. Each whole rewrite writes the whole
+partition. Each band's scan opens only the files whose cluster bounds overlap
+the band, and every file that records no cluster bounds, and reads their row
+groups whose statistics overlap it: a file of the sorted run is read about once
+in all, and a file whose rows span the whole range, such as a training's
+output, once per band. In a partition larger than ten target sizes, a whole
+rewrite comes once per tenth of the partition of new or deleted data, so each
+byte written costs about ten bytes of rewriting whatever the partition's size,
+and between rewrites a probe can read up to a tenth of the partition out of
+cluster order.
 
 **A partition is a run boundary.** Compaction merges within a partition, never
 across, so a table partitioned by month holds at least one sorted run per

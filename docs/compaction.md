@@ -148,11 +148,22 @@ On a table with a sort key, the compactor combines the small data files that
 the first rule in
 [Selecting the Files to Compact](#selecting-the-files-to-compact) selects, and
 sorts the rows of each new file on the sort column. Writes add data that is out
-of sort order, and deletes add deleted rows. When the two together reach the
-target size or half of the partition's undeleted data, whichever is smaller,
-the compactor rewrites the whole partition in sort order. The rewritten files
-hold consecutive ranges of the sort column, so a search reads little beyond the
-values that the search needs.
+of sort order, and deletes add deleted rows. The compactor rewrites the whole
+partition in sort order when the two together reach a threshold. When half of
+the partition's undeleted data is smaller than the target size, the threshold
+is that half. Otherwise, the threshold is the target size or a tenth of the
+undeleted data, whichever is larger. The rewritten files hold consecutive
+ranges of the sort column, so a search reads little beyond the values that the
+search needs.
+
+The threshold balances the cost of rewriting against the cost of searching. In
+a partition of up to ten times the target size, the threshold is at most the
+target size. A search of such a partition reads at most about one target size
+of data that is out of sort order. In a larger partition, the threshold is a
+tenth of the partition's undeleted data. Each byte of new or deleted data then
+costs about ten bytes of rewriting, whatever the size of the partition. Between
+rewrites, a search of such a partition can read up to a tenth of the partition
+in out-of-order data.
 
 The compactor rewrites a partition one range of values at a time, so the
 rewrite holds about one range in memory rather than the whole partition. Each

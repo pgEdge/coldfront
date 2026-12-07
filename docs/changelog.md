@@ -82,6 +82,10 @@ this project adheres to
 - Without `--target-size-mb`, the compactor writes files of the size that the
   table's `write.target-file-size-bytes` property sets, or 512 MiB when the
   table does not set the property, in place of 128 MiB.
+- The compactor sorts only on an `integer` column. A table whose
+  `coldfront.sort-key` property starts with a column of another type, such as
+  `bigint`, is not compacted, and the compactor logs a `NOT compacted` warning
+  that names the column.
 
 ### Fixed
 
