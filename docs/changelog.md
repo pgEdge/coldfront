@@ -70,15 +70,22 @@ this project adheres to
   size of the file, and removes a position-delete file once it has rewritten
   every data file that the delete file names. A partition with fewer than five
   small files kept the delete files of a cold `UPDATE`, `DELETE` or `MERGE`,
-  and every query on the table read them. The compactor does not rewrite a
-  data file of a table with a `coldfront.sort-key` property for its deleted
-  rows alone. The dry run reports the files to rewrite out of the files
+  and every query on the table read them. On a table with a
+  `coldfront.sort-key` property, deleted rows count toward rewriting a whole
+  partition. The dry run reports the files to rewrite out of the files
   scanned.
 - The compactor's `--orphans` step refuses a table whose `gc.enabled` property
   is `false`, as `--expire-snapshots` does, because another table can
   reference the files under its location. ColdFront does not set the property.
 - The compactor retries a compaction or expiry commit that the catalog
   rejects with HTTP 409 up to four times.
+- Without `--target-size-mb`, the compactor writes files of the size that the
+  table's `write.target-file-size-bytes` property sets, or 512 MiB when the
+  table does not set the property, in place of 128 MiB.
+- The compactor sorts only on an `integer` column. A table whose
+  `coldfront.sort-key` property starts with a column of another type, such as
+  `bigint`, is not compacted, and the compactor logs a `NOT compacted` warning
+  that names the column.
 
 ### Fixed
 
@@ -108,9 +115,15 @@ this project adheres to
   tables in the same transaction block is not supported", and both tiers
   rolled back.
 - A compaction that rewrites a data file larger than 128 MiB keeps every row
-  of the file. With a `--target-size-mb` above the default, such a compaction
-  failed with `delete data file paths must be unique` or removed rows of the
-  file without an error.
+  of the file. With a `--target-size-mb` above 128, such a compaction failed
+  with `delete data file paths must be unique` or removed rows of the file
+  without an error.
+- A compaction of a clustered vector table rewrites each partition in cluster
+  order, so a search reads little beyond the clusters that the search probes.
+  The compactor sorted rows only within groups of files up to the target size,
+  so every file of a table written in batches still held every cluster. A
+  search then read row groups from every file, and at a 128 MiB target a table
+  of batch files larger than about 26 MiB was not compacted at all.
 - Two nodes could both hold the bakery for one table when their clocks
   disagreed by more than a few milliseconds. One of the two commits then
   failed with HTTP 409. A bakery ticket is the node's clock. A node could

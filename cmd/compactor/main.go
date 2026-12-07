@@ -1,6 +1,6 @@
 // Command compactor consolidates an Iceberg table's many small Parquet data
 // files into fewer large ones (data-file compaction) for ColdFront cold tiers,
-// via apache/iceberg-go's ExecuteCompactionGroup and RewriteFiles.
+// through apache/iceberg-go's scans, writer and rewrite commit.
 //
 // It is a SEPARATE Go module from the archiver on purpose: iceberg-go pulls a
 // heavy dependency tree (arrow + cloud SDKs) that must never link into the lean
@@ -45,7 +45,7 @@ type runOpts struct {
 func main() {
 	dsn := flag.String("dsn", "", "PostgreSQL connection string (default: the libpq environment); the catalog and the cold-store credential are read from that server")
 	tableName := flag.String("table", "", "[schema.]table to maintain; schema (default public) maps to the Iceberg namespace (required)")
-	targetMB := flag.Int64("target-size-mb", 128, "compaction: target output Parquet file size in MiB")
+	targetMB := flag.Int64("target-size-mb", 0, "compaction: target output Parquet file size in MiB (default: the table's write.target-file-size-bytes, or 512)")
 	dryRun := flag.Bool("dry-run", false, "plan only — report what would change, change nothing")
 	expire := flag.Bool("expire-snapshots", false, "also expire old snapshots and reclaim the files they alone pinned")
 	retainLast := flag.Int("expire-retain-last", 1, "with --expire-snapshots: keep at least this many most-recent snapshots (a floor, not a target)")
@@ -67,7 +67,9 @@ func main() {
 			" [--orphans [--orphan-age D]]")
 		os.Exit(2)
 	}
-	if err := checkFlags(*targetMB, *orphanAge); err != nil {
+	given := false
+	flag.Visit(func(f *flag.Flag) { given = given || f.Name == "target-size-mb" })
+	if err := checkFlags(*targetMB, given, *orphanAge); err != nil {
 		fmt.Fprintf(os.Stderr, "compactor: %v\n", err)
 		os.Exit(2)
 	}
@@ -87,12 +89,13 @@ func main() {
 	}
 }
 
-// checkFlags refuses, before anything connects, a --target-size-mb below 1 or
-// one whose byte count overflows int64, and an --orphan-age of 0 or less, which
-// lets an orphan pass delete files a writer has staged but not yet committed.
-func checkFlags(targetMB int64, orphanAge time.Duration) error {
+// checkFlags refuses, before anything connects, a --target-size-mb given below 1
+// or one whose byte count overflows int64, and an --orphan-age of 0 or less,
+// which lets an orphan pass delete files a writer has staged but not yet
+// committed.
+func checkFlags(targetMB int64, given bool, orphanAge time.Duration) error {
 	const maxMB = math.MaxInt64 >> 20
-	if targetMB < 1 || targetMB > maxMB {
+	if given && (targetMB < 1 || targetMB > maxMB) {
 		return fmt.Errorf("--target-size-mb must be between 1 and %d, got %d", maxMB, targetMB)
 	}
 	if orphanAge <= 0 {
@@ -182,6 +185,14 @@ func newClaimer(ctx context.Context, dsn, icebergRef string) (claim func(func() 
 	}
 }
 
+// sizeText prints a size in MiB, or in bytes when it is below 1 MiB.
+func sizeText(n int64) string {
+	if n < 1<<20 {
+		return fmt.Sprintf("%d bytes", n)
+	}
+	return fmt.Sprintf("%d MiB", n>>20)
+}
+
 // doCompaction plans + (unless dry-run) rewrites the planned files under one claim.
 // Detection self-gates: an empty plan is a clean no-op.
 func doCompaction(ctx context.Context, cat *rest.Catalog, ns, tableName string, o runOpts) error {
@@ -209,12 +220,14 @@ func doCompaction(ctx context.Context, cat *rest.Catalog, ns, tableName string, 
 		files += len(g.Tasks)
 		in += g.TotalSizeBytes
 	}
-	fmt.Fprintf(os.Stderr, "compactor: %s.%s — %d group(s), %d of %d files to rewrite (%d MiB in)\n",
-		ns, tableName, len(plan.groups), files, plan.plan.TotalInputFiles, in>>20)
+	fmt.Fprintf(os.Stderr, "compactor: %s.%s — %d group(s), %d of %d files to rewrite (%d MiB in), "+
+		"target %s from %s, %d partition(s) rewritten whole\n",
+		ns, tableName, len(plan.groups), files, plan.plan.TotalInputFiles, in>>20,
+		sizeText(plan.target), plan.targetFrom, plan.whole)
 	if o.dryRun {
 		return nil
 	}
-	res, err := rewrite(ctx, tbl, plan, o.targetSize)
+	res, err := rewrite(ctx, tbl, plan)
 	if err != nil {
 		return err
 	}

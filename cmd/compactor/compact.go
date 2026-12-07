@@ -2,12 +2,21 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"iter"
+	"math"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/compute"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/rest"
@@ -31,29 +40,35 @@ func openCatalog(ctx context.Context, cfg *Config) (*rest.Catalog, error) {
 // planResult bundles the rewrite groups with the planner's summary (for logging
 // and the no-op decision).
 type planResult struct {
-	groups  []table.CompactionTaskGroup
-	plan    compaction.Plan
-	sorted  bool                // the table declares a sort key: merge, do not concatenate
-	sortKey iceberg.NestedField // the column to merge on, when sorted
-	keep    map[string]bool     // delete files that also apply to a data file the plan leaves out (see keptDeletes)
-	skipped string              // non-empty: why the rewrite must leave this table alone
+	groups     []table.CompactionTaskGroup
+	plan       compaction.Plan
+	sorted     bool                // the table declares a sort key: merge, do not concatenate
+	sortKey    iceberg.NestedField // the column to merge on, when sorted
+	keep       map[string]bool     // delete files that also apply to a data file the plan leaves out (see keptDeletes)
+	skipped    string              // non-empty: why the rewrite must leave this table alone
+	target     int64               // the output file size in bytes
+	targetFrom string              // what set target (see targetOf)
+	whole      int                 // the partitions rewritten whole (see rewriteWhole)
 }
 
 // sortKeyProp names the column a table's data files are ordered by. Set it on
 // tables whose query speed depends on row-group pruning; a table without it is
 // rewritten as it arrives, with no ordering step.
 //
-// With it, a rewrite merges each group on that column rather than appending its
-// files, so every output row group spans adjacent key values and its statistics
-// stay useful. Row group *size* is separate: iceberg-go starts a new group at
-// write.parquet.row-group-limit rows (default 1,048,576) or once a group's
-// written bytes reach write.parquet.row-group-size-bytes (default 128 MiB).
+// With it, a rewrite orders a partition's rows on that column rather than
+// appending its files, so every output row group spans adjacent key values and
+// its statistics stay useful. Row group *size* is separate: iceberg-go starts a
+// new group at write.parquet.row-group-limit rows (default 1,048,576) or once a
+// group's written bytes reach write.parquet.row-group-size-bytes (default 128
+// MiB).
 const sortKeyProp = "coldfront.sort-key"
 
 // sortField returns the schema field named by sortKeyProp. The bool is false when
 // the property is absent, which is not an error: an unsorted table has no order
 // to preserve. A property naming a column that is not in the schema IS an error,
-// because rewriting anyway would scramble the layout it was meant to protect.
+// because rewriting anyway would scramble the layout it was meant to protect,
+// and so is one naming a column that is not an int: the bands divide an int
+// column's range, and on any other column one band would hold the partition.
 //
 // Only the leading column of a compound key matters here. Files are ordered by
 // it; within one of its values a secondary key never straddles two files.
@@ -67,6 +82,10 @@ func sortField(props iceberg.Properties, sc *iceberg.Schema) (iceberg.NestedFiel
 	if !ok {
 		return iceberg.NestedField{}, false, fmt.Errorf(
 			"%s names column %q, which the table schema does not have", sortKeyProp, name)
+	}
+	if !field.Type.Equals(iceberg.PrimitiveTypes.Int32) {
+		return iceberg.NestedField{}, false, fmt.Errorf(
+			"%s names column %q of type %s, and the compactor sorts only on an int column", sortKeyProp, name, field.Type)
 	}
 	return field, true, nil
 }
@@ -88,9 +107,10 @@ func loadTableErr(ns, name string, err error) error {
 // data files that a position-delete file names (see names) and the planner
 // leaves out are rewritten as well, whatever their size, in one more group per
 // partition: the rewrite applies the deletes, so a delete file is dropped once
-// nothing it names is left and scans stop reading it. A sorted table's groups
-// are merged in memory (see rewrite), and only the planner bounds a group by
-// the target size.
+// nothing it names is left and scans stop reading it. On a sorted table, a
+// partition with enough of its data out of order or deleted (see rewriteWhole)
+// is rewritten whole instead of by the planner's groups. Every group of a
+// sorted table is rewritten in key order (see rewriteBands).
 //
 // This is the detection step: an empty plan.groups means there is nothing to
 // rewrite, a clean no-op.
@@ -99,6 +119,7 @@ func planCompaction(ctx context.Context, cat catalog.Catalog, ns, name string, t
 	if err != nil {
 		return nil, nil, loadTableErr(ns, name, err)
 	}
+	targetSize, targetFrom := targetOf(targetSize, tbl.Properties())
 	sortKey, sorted, err := sortField(tbl.Properties(), tbl.Schema())
 	if err != nil {
 		return tbl, &planResult{skipped: err.Error()}, nil
@@ -129,29 +150,41 @@ func planCompaction(ctx context.Context, cat catalog.Catalog, ns, name string, t
 			TotalSizeBytes: g.TotalSizeBytes,
 		}
 	}
-	if !sorted {
+	var whole int
+	if sorted {
+		for _, p := range partitionGroups(tasks) {
+			if rewriteWhole(p, sortKey, targetSize) {
+				whole++
+				groups = append(slices.DeleteFunc(groups, func(g table.CompactionTaskGroup) bool {
+					return partitionKey(g.Tasks[0].File) == p.PartitionKey
+				}), p)
+			}
+		}
+	} else {
 		planned := rewrittenFiles(groups)
-		byPartition := map[string]int{} // partition to the index of its group
-		for _, t := range tasks {
-			named := slices.ContainsFunc(t.DeleteFiles, func(d iceberg.DataFile) bool {
+		named := slices.DeleteFunc(slices.Clone(tasks), func(t table.FileScanTask) bool {
+			return planned[t.File.FilePath()] || !slices.ContainsFunc(t.DeleteFiles, func(d iceberg.DataFile) bool {
 				return names(d, t.File.FilePath(), live)
 			})
-			if !named || planned[t.File.FilePath()] {
-				continue
-			}
-			key := partitionKey(t.File)
-			i, ok := byPartition[key]
-			if !ok {
-				i = len(groups)
-				byPartition[key] = i
-				groups = append(groups, table.CompactionTaskGroup{PartitionKey: key})
-			}
-			groups[i].Tasks = append(groups[i].Tasks, t)
-			groups[i].TotalSizeBytes += t.File.FileSizeBytes()
-		}
+		})
+		groups = append(groups, partitionGroups(named)...)
 	}
 	return tbl, &planResult{groups: groups, plan: plan, sorted: sorted, sortKey: sortKey,
-		keep: keptDeletes(live, tasks, groups)}, nil
+		keep: keptDeletes(live, tasks, groups), target: targetSize, targetFrom: targetFrom, whole: whole}, nil
+}
+
+// targetOf returns the output file size of a compaction and what set it: given,
+// the size of --target-size-mb, when it is not zero, else the table's
+// write.target-file-size-bytes when it reads as a number, else iceberg-go's
+// default of 512 MiB.
+func targetOf(given int64, props iceberg.Properties) (int64, string) {
+	if given != 0 {
+		return given, "--target-size-mb"
+	}
+	if size, err := strconv.ParseInt(props[table.WriteTargetFileSizeBytesKey], 10, 64); err == nil {
+		return size, table.WriteTargetFileSizeBytesKey
+	}
+	return table.WriteTargetFileSizeBytesDefault, "iceberg-go's default"
 }
 
 // wholeFiles returns one task per data file, covering all of the file, and the
@@ -183,14 +216,142 @@ const filePathBoundID = 2147483646
 // naming every data file it is attached to, which rewrites more files and
 // loses no delete.
 func names(d iceberg.DataFile, path string, live map[string]bool) bool {
+	named, ok := namedPath(d)
+	return !ok || !live[named] || named == path
+}
+
+// namedPath returns the file_path bounds of position-delete file d, and whether
+// they are equal, so that they name a single data file.
+func namedPath(d iceberg.DataFile) (string, bool) {
 	lower, upper := d.LowerBoundValues()[filePathBoundID], d.UpperBoundValues()[filePathBoundID]
-	return !bytes.Equal(lower, upper) || !live[string(lower)] || string(lower) == path
+	return string(lower), bytes.Equal(lower, upper)
+}
+
+// liveBytes returns the part of a data file's size that its undeleted rows take,
+// counting as deleted the rows of each delete file that names that file alone.
+func liveBytes(t table.FileScanTask) int64 {
+	var deleted int64
+	for _, d := range t.DeleteFiles {
+		if named, ok := namedPath(d); ok && named == t.File.FilePath() {
+			deleted += d.Count()
+		}
+	}
+	if rows := t.File.Count(); rows > 0 {
+		return t.File.FileSizeBytes() - t.File.FileSizeBytes()*min(deleted, rows)/rows
+	}
+	return t.File.FileSizeBytes()
 }
 
 // partitionKey identifies a data file's partition: its spec and its partition
 // values, printed so that a NULL and each string differ.
 func partitionKey(f iceberg.DataFile) string {
 	return fmt.Sprintf("%d %#v", f.SpecID(), f.Partition())
+}
+
+// partitionGroups returns the tasks in one group per partition, in the order
+// each partition first appears.
+func partitionGroups(tasks []table.FileScanTask) []table.CompactionTaskGroup {
+	var groups []table.CompactionTaskGroup
+	index := map[string]int{}
+	for _, t := range tasks {
+		key := partitionKey(t.File)
+		i, ok := index[key]
+		if !ok {
+			i = len(groups)
+			index[key] = i
+			groups = append(groups, table.CompactionTaskGroup{PartitionKey: key})
+		}
+		groups[i].Tasks = append(groups[i].Tasks, t)
+		groups[i].TotalSizeBytes += t.File.FileSizeBytes()
+	}
+	return groups
+}
+
+// keyRange returns the lowest lower bound and the highest upper bound that the
+// files record for an int column. ok is false when no file records bounds for
+// it.
+func keyRange(tasks []table.FileScanTask, field iceberg.NestedField) (lo, hi int64, ok bool) {
+	for _, t := range tasks {
+		l, u, fok := fileRange(t.File, field)
+		if !fok {
+			continue
+		}
+		if !ok {
+			lo, hi, ok = l, u, true
+		}
+		lo, hi = min(lo, l), max(hi, u)
+	}
+	return lo, hi, ok
+}
+
+// fileRange returns the bounds a data file records for an int column. ok is
+// false when it records none, as for a column whose every value is NULL.
+func fileRange(f iceberg.DataFile, field iceberg.NestedField) (lo, hi int64, ok bool) {
+	lo, lok := intBound(f.LowerBoundValues(), field)
+	hi, hok := intBound(f.UpperBoundValues(), field)
+	return lo, hi, lok && hok
+}
+
+// intBound decodes a file's lower or upper bound for an int column.
+func intBound(bounds map[int][]byte, field iceberg.NestedField) (int64, bool) {
+	lit, err := iceberg.LiteralFromBytes(field.Type, bounds[field.ID])
+	if err != nil {
+		return 0, false
+	}
+	switch v := lit.(type) {
+	case iceberg.Int32Literal:
+		return int64(v), true
+	}
+	return 0, false
+}
+
+// wholeShare is the share of a large partition's live data, 1/wholeShare, that
+// may lie outside its ordered run before the partition is rewritten whole (see
+// rewriteWhole). Whole rewrites then cost about wholeShare bytes written per
+// byte of new or deleted data, whatever the partition's size, and between
+// rewrites a search can read up to that share of the partition in out-of-order
+// data.
+const wholeShare = 10
+
+// rewriteWhole reports whether a partition of a sorted table is rewritten
+// whole: whether the live data outside its longest ordered run (see
+// orderedRun), together with its deleted rows (see liveBytes), reaches half the
+// partition's live data when that is below the target size, and otherwise the
+// target size or 1/wholeShare of the live data, whichever is larger. A file
+// with no bounds for the key, whose rows are all unassigned, is neither in the
+// run nor outside it, and counts only for its deleted rows.
+// A rewritten partition is one ordered run with no deleted row, so the next
+// plan leaves it alone until writes add to either.
+func rewriteWhole(g table.CompactionTaskGroup, field iceberg.NestedField, targetSize int64) bool {
+	var spans []keySpan
+	var live, ranged, dead int64
+	for _, t := range g.Tasks {
+		l := liveBytes(t)
+		dead, live = dead+t.File.FileSizeBytes()-l, live+l
+		if lo, hi, ok := fileRange(t.File, field); ok {
+			spans = append(spans, keySpan{lo, hi, l})
+			ranged += l
+		}
+	}
+	out := ranged - orderedRun(spans) + dead
+	return out > 0 && out >= max(min(targetSize, live/2), live/wholeShare)
+}
+
+// keySpan is a data file's key range and the bytes of its live rows.
+type keySpan struct{ lo, hi, bytes int64 }
+
+// orderedRun returns the bytes of the largest set of files whose key ranges
+// share at most a boundary value: the partition's longest ordered run. A probe
+// reads about one row group of each run per probed key value. The set comes
+// from weighted interval scheduling over the spans, ordered by upper bound.
+func orderedRun(spans []keySpan) int64 {
+	slices.SortFunc(spans, func(a, b keySpan) int { return cmp.Or(cmp.Compare(a.hi, b.hi), cmp.Compare(a.lo, b.lo)) })
+	best := make([]int64, len(spans)+1) // best[i]: the longest run of the first i spans
+	for i, s := range spans {
+		before := sort.Search(i, func(j int) bool { return spans[j].hi > s.lo })
+		best[i+1] = max(best[i], best[before]+s.bytes)
+	}
+	return best[len(spans)]
 }
 
 // readWorkers returns the number of scan workers that read a group: one for a
@@ -244,12 +405,12 @@ func keptDeletes(live map[string]bool, tasks []table.FileScanTask, groups []tabl
 }
 
 // rewrite executes the planned compaction as a single atomic rewrite snapshot
-// and commits it to the catalog. Each group goes through iceberg-go's own group
-// executor, which sorts it on a sorted table, and every delete file in p.keep
-// stays in the table.
+// and commits it to the catalog. A table with no sort key rewrites each group
+// through iceberg-go's own group executor, a sorted table each group by bands
+// (see rewriteBands), and every delete file in p.keep stays in the table.
 //
-// A sorted table merges each group on its sort column instead of concatenating
-// it. Concatenation preserves order only while a group's input ranges are
+// A sorted table rewrites a group in key order instead of concatenating its
+// files. Concatenation preserves order only while the files' ranges are
 // disjoint, which is true of a table built by one sorted pass and false as soon
 // as writes land clustered: a batch cold write orders its own rows, so each new
 // file spans the whole of key space and appending two of them interleaves two
@@ -264,26 +425,21 @@ func keptDeletes(live map[string]bool, tasks []table.FileScanTask, groups []tabl
 // WHOLE read->rewrite->commit so the commit's parent snapshot is captured under
 // the claim, the stock-ordering discipline proved safe in docs/formal
 // (Bakery.cfg).
-func rewrite(ctx context.Context, tbl *table.Table, p *planResult, targetSize int64) (*table.RewriteResult, error) {
-	opts := []table.CompactionGroupOption{table.WithCompactionTargetFileSize(targetSize)}
-	if p.sorted {
-		order, err := table.NewSortOrder(table.InitialSortOrderID, []table.SortField{{
-			SourceIDs: []int{p.sortKey.ID}, Transform: iceberg.IdentityTransform{},
-			Direction: table.SortASC, NullOrder: table.NullsLast,
-		}})
-		if err != nil {
-			return nil, fmt.Errorf("sort order: %w", err)
-		}
-		opts = append(opts, table.WithCompactionSortOrder(order))
-	}
+func rewrite(ctx context.Context, tbl *table.Table, p *planResult) (*table.RewriteResult, error) {
 	txn := tbl.NewTransaction()
 	rw := txn.NewRewrite(nil)
 	res := &table.RewriteResult{}
 	dropped := map[string]bool{}
 
 	for _, g := range p.groups {
-		gr, err := table.ExecuteCompactionGroup(ctx, tbl, g,
-			append(opts, table.WithCompactionScanConcurrency(readWorkers(g, targetSize)))...)
+		var gr table.CompactionGroupResult
+		var err error
+		if p.sorted {
+			gr, err = rewriteBands(ctx, tbl, g, p.sortKey, p.target)
+		} else {
+			gr, err = table.ExecuteCompactionGroup(ctx, tbl, g, table.WithCompactionTargetFileSize(p.target),
+				table.WithCompactionScanConcurrency(readWorkers(g, p.target)))
+		}
 		if err != nil {
 			return nil, fmt.Errorf("rewrite data files: %w", err)
 		}
@@ -310,4 +466,222 @@ func rewrite(ctx context.Context, tbl *table.Table, p *planResult, targetSize in
 		return nil, fmt.Errorf("commit rewrite: %w", err)
 	}
 	return res, nil
+}
+
+// rewriteBands rewrites a group of a sorted table in key order, one band of key
+// values at a time, so that its files cover consecutive, disjoint key ranges.
+// Each band reads only the files that can hold its keys (see keyBand.tasks),
+// with its range as the scan's row filter, which skips every row group whose
+// statistics fall outside it and applies the group's deletes, then sorts the
+// rows in memory. The bands divide the key range that the files' bounds
+// report into equal parts, one for about every targetSize bytes of the group's
+// undeleted rows, so a rewrite holds about one band in memory whatever the
+// group's size, and the writer cuts files at the target across bands.
+func rewriteBands(ctx context.Context, tbl *table.Table, g table.CompactionTaskGroup,
+	field iceberg.NestedField, targetSize int64) (table.CompactionGroupResult, error) {
+	res := table.CompactionGroupResult{PartitionKey: g.PartitionKey, BytesBefore: g.TotalSizeBytes,
+		SafePosDeletes: table.CollectSafePositionDeletes(g.Tasks)}
+	for _, t := range g.Tasks {
+		res.OldDataFiles = append(res.OldDataFiles, t.File)
+	}
+	keyBands := bands(g, field, targetSize)
+	// Every band has the same projection, so the first band's scan gives the
+	// schema of all of them. The scan reads nothing until its records are ranged.
+	schema, _, err := bandScan(tbl, keyBands[0].filter(field)).ReadTasks(ctx, g.Tasks)
+	if err != nil {
+		return res, fmt.Errorf("group %q: %w", g.PartitionKey, err)
+	}
+	for f, err := range table.WriteRecords(ctx, tbl, schema, sortedBands(ctx, tbl, g.Tasks, keyBands, field),
+		table.WithClusteredWrite(), table.WithTargetFileSize(targetSize), table.WithRecordBatchBufferSize(1)) {
+		if err != nil {
+			return res, fmt.Errorf("group %q: %w", g.PartitionKey, err)
+		}
+		res.NewDataFiles = append(res.NewDataFiles, f)
+		res.BytesAfter += f.FileSizeBytes()
+	}
+	return res, nil
+}
+
+// bands returns a group's bands, in key order (see rewriteBands), one for about
+// every targetSize bytes of the group's undeleted rows (see liveBytes). Rows with
+// a NULL key follow them (see sortedBands).
+func bands(g table.CompactionTaskGroup, field iceberg.NestedField, targetSize int64) []keyBand {
+	lower := int64(math.MinInt64)
+	var out []keyBand
+	if lo, hi, ok := keyRange(g.Tasks, field); ok {
+		var live int64
+		for _, t := range g.Tasks {
+			live += liveBytes(t)
+		}
+		n := min(max((live+targetSize-1)/targetSize, 1), hi-lo+1)
+		width := (hi - lo + n) / n
+		for cut := lo + width; cut <= hi; cut += width {
+			out = append(out, keyBand{lower, cut})
+			lower = cut
+		}
+	}
+	return append(out, keyBand{lower, math.MaxInt64})
+}
+
+// keyBand is a band's range of key values, from lo up to but not including hi.
+// The first band starts at math.MinInt64 and the last ends at math.MaxInt64, so
+// a row outside the range the files' bounds report still falls in one.
+type keyBand struct{ lo, hi int64 }
+
+// filter returns the row filter that keeps the rows whose key is in the band.
+func (b keyBand) filter(field iceberg.NestedField) iceberg.BooleanExpression {
+	ref := iceberg.Reference(field.Name)
+	var f iceberg.BooleanExpression = iceberg.NotNull(ref)
+	if b.lo != math.MinInt64 {
+		f = iceberg.GreaterThanEqual(ref, b.lo)
+	}
+	if b.hi != math.MaxInt64 {
+		f = iceberg.NewAnd(f, iceberg.LessThan(ref, b.hi))
+	}
+	return f
+}
+
+// tasks returns the tasks whose files can hold a key of the band: those whose
+// bounds for the key overlap it, and those that record no bounds unless they
+// record every row's key as NULL. A scan opens every file it is given, before
+// it skips row groups.
+func (b keyBand) tasks(tasks []table.FileScanTask, field iceberg.NestedField) []table.FileScanTask {
+	return slices.DeleteFunc(slices.Clone(tasks), func(t table.FileScanTask) bool {
+		if lo, hi, ok := fileRange(t.File, field); ok {
+			return hi < b.lo || lo >= b.hi
+		}
+		nulls, ok := t.File.NullValueCounts()[field.ID]
+		return ok && nulls == t.File.Count()
+	})
+}
+
+// bandScan returns a scan of the rows of tbl that filter keeps, read by one
+// worker: each worker can hold the decoded rows of a whole file, and the rows
+// with a NULL key go to the writer as they are read, however many there are.
+// DuckDB 1.5.4 writes a vector column's pages above the Parquet reader's
+// default limits of 64 MiB compressed and 256 MiB uncompressed: a page of
+// 1,024-dimension vectors that vector_train rewrote held 107 MB compressed.
+// Parquet records a page's size as an int32.
+func bandScan(tbl *table.Table, filter iceberg.BooleanExpression) *table.Scan {
+	limit := strconv.Itoa(math.MaxInt32)
+	return tbl.Scan(table.WithRowFilter(filter), table.WithMaxConcurrency(1), table.WithOptions(iceberg.Properties{
+		table.ParquetMaxCompressedPageSizeBytesKey:   limit,
+		table.ParquetMaxUncompressedPageSizeBytesKey: limit,
+	}))
+}
+
+// sortRows is the number of rows of a sorted band that go to the writer in one
+// batch, which bounds the sorted copy of a band held at once.
+const sortRows = 8192
+
+// sortedBands yields the rows of each band in key order, one band at a time,
+// then the rows whose key is NULL, read from the files that do not record a
+// NULL count of zero for the key. Those rows have no order among themselves, so
+// they go to the writer as the scan yields them, however many there are.
+func sortedBands(ctx context.Context, tbl *table.Table, tasks []table.FileScanTask,
+	keyBands []keyBand, field iceberg.NestedField) iter.Seq2[arrow.RecordBatch, error] {
+	return func(yield func(arrow.RecordBatch, error) bool) {
+		for _, b := range keyBands {
+			band, err := readBand(ctx, tbl, b.tasks(tasks, field), b.filter(field))
+			if err != nil {
+				yield(nil, fmt.Errorf("read band: %w", err))
+				return
+			}
+			if band == nil {
+				continue
+			}
+			more := yieldSorted(ctx, band, field, yield)
+			band.Release()
+			if !more {
+				return
+			}
+		}
+		withNulls := slices.DeleteFunc(slices.Clone(tasks), func(t table.FileScanTask) bool {
+			nulls, ok := t.File.NullValueCounts()[field.ID]
+			return ok && nulls == 0
+		})
+		_, records, err := bandScan(tbl, iceberg.IsNull(iceberg.Reference(field.Name))).ReadTasks(ctx, withNulls)
+		if err != nil {
+			yield(nil, fmt.Errorf("read band: %w", err))
+			return
+		}
+		for rec, err := range records {
+			if err != nil {
+				yield(nil, fmt.Errorf("read band: %w", err))
+				return
+			}
+			if !yield(rec, nil) {
+				return
+			}
+		}
+	}
+}
+
+// readBand reads the rows of tasks that filter keeps into one record batch, or
+// returns nil when filter keeps none.
+func readBand(ctx context.Context, tbl *table.Table, tasks []table.FileScanTask,
+	filter iceberg.BooleanExpression) (arrow.RecordBatch, error) {
+	schema, records, err := bandScan(tbl, filter).ReadTasks(ctx, tasks)
+	if err != nil {
+		return nil, err
+	}
+	var batches []arrow.RecordBatch
+	defer func() {
+		for _, b := range batches {
+			b.Release()
+		}
+	}()
+	var rows int64
+	for rec, err := range records {
+		if err != nil {
+			return nil, err
+		}
+		batches = append(batches, rec)
+		rows += rec.NumRows()
+	}
+	if rows == 0 {
+		return nil, nil
+	}
+	cols := make([]arrow.Array, schema.NumFields())
+	for i := range cols {
+		chunks := make([]arrow.Array, len(batches))
+		for j, b := range batches {
+			chunks[j] = b.Column(i)
+		}
+		col, err := array.Concatenate(chunks, memory.DefaultAllocator)
+		if err != nil {
+			return nil, err
+		}
+		defer col.Release()
+		cols[i] = col
+	}
+	return array.NewRecordBatch(schema, cols, rows), nil
+}
+
+// yieldSorted yields band's rows in field's order, sortRows at a time, and
+// reports whether the consumer wants more.
+func yieldSorted(ctx context.Context, band arrow.RecordBatch, field iceberg.NestedField,
+	yield func(arrow.RecordBatch, error) bool) bool {
+	order, err := compute.SortIndicesArray(ctx, band.Column(band.Schema().FieldIndices(field.Name)[0]),
+		compute.SortKey{Order: compute.SortOrderAscending})
+	if err != nil {
+		yield(nil, fmt.Errorf("sort band: %w", err))
+		return false
+	}
+	defer order.Release()
+	for i := int64(0); i < band.NumRows(); i += sortRows {
+		idx := array.NewSlice(order, i, min(i+sortRows, band.NumRows()))
+		taken, err := compute.Take(ctx, *compute.DefaultTakeOptions(),
+			compute.NewDatumWithoutOwning(band), compute.NewDatumWithoutOwning(idx))
+		idx.Release()
+		if err != nil {
+			yield(nil, fmt.Errorf("sort band: %w", err))
+			return false
+		}
+		// WriteRecords releases each batch it consumes.
+		if !yield(taken.(*compute.RecordDatum).Value, nil) {
+			return false
+		}
+	}
+	return true
 }

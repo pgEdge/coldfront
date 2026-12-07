@@ -59,28 +59,30 @@ func TestNewClaimer_ConnectsOnFirstClaimOnly(t *testing.T) {
 	}
 }
 
-// checkFlags refuses, by flag name, a target size below 1 MiB or one whose byte
-// count overflows int64, and an orphan age of 0 or less.
+// checkFlags refuses, by flag name, a target size given below 1 MiB or one whose
+// byte count overflows int64, and an orphan age of 0 or less. A target size not
+// given is the table's own.
 func TestCheckFlags_RefusesValuesTheCompactorCannotHonour(t *testing.T) {
 	const sizeErr = "--target-size-mb must be between 1 and 8796093022207, got "
 	cases := []struct {
 		name      string
 		targetMB  int64
+		given     bool
 		orphanAge time.Duration
 		want      string
 	}{
-		{"zero size", 0, 72 * time.Hour, sizeErr + "0"},
-		{"negative size", -5, 72 * time.Hour, sizeErr + "-5"},
-		{"size whose bytes overflow", 8796093022208, 72 * time.Hour, sizeErr + "8796093022208"},
-		{"zero orphan age", 128, 0, "--orphan-age must be positive, got 0s"},
-		{"negative orphan age", 128, -time.Hour, "--orphan-age must be positive, got -1h0m0s"},
-		{"defaults", 128, 72 * time.Hour, ""},
-		{"smallest values", 1, time.Second, ""},
-		{"largest size", 8796093022207, 72 * time.Hour, ""},
+		{"zero size", 0, true, 72 * time.Hour, sizeErr + "0"},
+		{"negative size", -5, true, 72 * time.Hour, sizeErr + "-5"},
+		{"size whose bytes overflow", 8796093022208, true, 72 * time.Hour, sizeErr + "8796093022208"},
+		{"zero orphan age", 0, false, 0, "--orphan-age must be positive, got 0s"},
+		{"negative orphan age", 0, false, -time.Hour, "--orphan-age must be positive, got -1h0m0s"},
+		{"defaults", 0, false, 72 * time.Hour, ""},
+		{"smallest values", 1, true, time.Second, ""},
+		{"largest size", 8796093022207, true, 72 * time.Hour, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			err := checkFlags(c.targetMB, c.orphanAge)
+			err := checkFlags(c.targetMB, c.given, c.orphanAge)
 			if c.want == "" {
 				if err != nil {
 					t.Fatalf("refused valid values: %v", err)
@@ -91,5 +93,15 @@ func TestCheckFlags_RefusesValuesTheCompactorCannotHonour(t *testing.T) {
 				t.Fatalf("got %v, want %q", err, c.want)
 			}
 		})
+	}
+}
+
+// The plan line prints a target below 1 MiB in bytes, so a small
+// write.target-file-size-bytes does not print as 0 MiB.
+func TestSizeText(t *testing.T) {
+	for n, want := range map[int64]string{4096: "4096 bytes", 1 << 20: "1 MiB", 512 << 20: "512 MiB"} {
+		if got := sizeText(n); got != want {
+			t.Errorf("sizeText(%d) = %q, want %q", n, got, want)
+		}
 	}
 }
