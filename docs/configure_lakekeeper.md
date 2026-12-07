@@ -16,6 +16,12 @@ matches how you install Lakekeeper:
 [on bare metal](#installing-and-configuring-lakekeeper-on-bare-metal), or
 [on Docker](#installing-and-configuring-lakekeeper-on-docker).
 
+Synchronize the clocks of the Lakekeeper host and every PostgreSQL and
+compactor host with an NTP client such as
+[chrony](https://chrony-project.org/). Lakekeeper rejects a new snapshot dated
+more than one minute ahead of its own clock, so a cold write or a compaction
+from a host whose clock runs ahead fails until the clocks agree.
+
 ## Installing and Configuring Lakekeeper with Packages
 
 The `pgedge-lakekeeper` package from the pgEdge Enterprise Postgres repository
@@ -39,7 +45,7 @@ Use the following steps to install the binary and its service files:
 
     ```bash
     ARCH=$(uname -m)   # x86_64 or aarch64
-    LAKEKEEPER_VERSION=0.13.1
+    LAKEKEEPER_VERSION=0.15.1
     curl -LO "https://github.com/lakekeeper/lakekeeper/releases/download/v${LAKEKEEPER_VERSION}/lakekeeper-${ARCH}-unknown-linux-gnu.tar.gz"
     tar xzf "lakekeeper-${ARCH}-unknown-linux-gnu.tar.gz"
     sudo install -m 0755 lakekeeper /usr/bin/lakekeeper

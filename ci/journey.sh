@@ -1,7 +1,7 @@
 #!/bin/bash
 # ci/journey.sh — THE canonical ColdFront user journey (the E2E spec).
 #
-# One ordered walk through every beta user story, parameterized by topology so
+# One ordered walk through every user story, parameterized by topology so
 # the SAME assertions run in every matrix cell. Run by ci/matrix.sh after a
 # topology is up (ci/topo/*.sh). Not -e: assertions must continue past a
 # failure so we see the full picture; the exit code comes from summary().

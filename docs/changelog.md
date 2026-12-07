@@ -8,21 +8,45 @@ this project adheres to
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-07
+
+pgEdge ColdFront 1.0.0 is the first release of ColdFront for production use.
+ColdFront keeps tables in PostgreSQL 16, 17, and 18. In its tiered and
+decoupled modes, ColdFront keeps cold data in Apache Iceberg, as Parquet on
+S3-compatible, Azure, or GCS storage. The application reads and writes both
+tiers through the same SQL, with no application changes.
+
+The release includes:
+
+- tiered mode, which keeps recent data in native PostgreSQL partitions,
+  archives older data to Iceberg on a watermark, and presents both tiers as a
+  single view.
+- decoupled mode, which stores a table entirely in Iceberg behind a PostgreSQL
+  view and adopts tables that already exist in the Iceberg catalog.
+- standalone partitioned mode, in which the `partitioner` creates upcoming
+  PostgreSQL range partitions and drops partitions past retention, with no
+  cold tier.
+- horizontal scale-out of decoupled mode across Spock nodes that share one
+  Lakekeeper catalog and one object store; the bakery protocol serializes
+  the Iceberg commits, and a TLA+ model verifies the safety of the protocol.
+- pgvector columns that tier like any other column, with clustering that
+  narrows a nearest-neighbour search to the nearest clusters.
+- vended credentials for AWS S3 and Azure ADLS Gen2, with which the database
+  stores no object-store credential.
+- the `compactor`, which merges the small Parquet files of the cold tier,
+  expires old snapshots, and removes orphan files.
+- packages for PostgreSQL 16, 17, and 18 in the pgEdge Enterprise Postgres
+  repository.
+
+The sections that follow list the changes since 1.0.0-beta4.
+
 ### Added
 
-- Each release tags the base image it builds on with the release version, as
-  `ghcr.io/pgedge/coldfront-duckdb-base:pg<major>-<version>` for PostgreSQL
-  16, 17, and 18, with `-amd64` and `-arm64` forms. Set `COLDFRONT_BASE` to
-  build the app image on one of these tags.
 - `coldfront.create_iceberg_namespace()` creates the Iceberg namespace of a
   decoupled table's schema with one SQL call.
 
 ### Changed
 
-- The app image build no longer needs a pgEdge repository client certificate.
-  The published base image now includes pgvector and the PostgreSQL
-  development headers the build compiles `coldfront` against, so only a build
-  of the base image installs from the pgEdge package repositories.
 - Without the Iceberg namespace of its schema,
   `coldfront.create_iceberg_table()` fails with the error
   `Schema with name "<schema>" does not exist` in place of HTTP 404.
@@ -147,6 +171,8 @@ this project adheres to
   its `INSERT` action writes an `ARRAY[...]` before that column.
 - A `numeric` constant in a cold write keeps every digit; a `numeric` array
   that needs more than 38 digits is refused.
+- The compactor is built with library versions that fix known security
+  vulnerabilities.
 
 ## [1.0.0-beta4] - 2026-11-17
 

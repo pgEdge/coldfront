@@ -636,7 +636,7 @@ services:
       args: { PG_MAJOR: 18 }
     environment: { PG_MAJOR: 18, MESH: "off" }   # entrypoint configures preload + GUCs
   lakekeeper:
-    image: quay.io/lakekeeper/catalog:latest
+    image: quay.io/lakekeeper/catalog:v0.15.1
     command: serve
   seaweedfs:
     image: chrislusf/seaweedfs:latest

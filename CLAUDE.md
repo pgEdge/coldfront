@@ -69,26 +69,6 @@ Every change keeps all five. A change that cannot is raised before it is made, n
 - `extension/coldfront/` — PGXS C extension. Requires `pg_config` and PG dev headers. Built inside the Docker image; users on bare-metal install with `make && make install`.
 - DuckDB's `row_number() OVER ()` is nondeterministic under parallel scan, so a downstream `REPEATABLE(n)` does not make a stochastic run reproducible; seed whatever actually varies, or accept the variance and average over it.
 
-## Upstream readiness
-
-Snapshots of upstream state for the next major moves. Re-verify before acting on either; both are dated and upstream moves independently of this repo.
-
-**PostgreSQL 19** (as of beta4, 2026-10-04; RC1 due early October):
-- `coldfront.c` needs two `#if PG_VERSION_NUM >= 190000` guards: `planner_hook`/`standard_planner` gained an `ExplainState *es` parameter (PG commit `c83ac02ec73`) for `coldfront_planner`, and `post_parse_analyze_hook` now passes `const JumbleState *` (`49cc0d41488`).
-- pg_duckdb vendors PostgreSQL's `ruleutils.c` per major; its PG 19 copy predates several upstream `ruleutils.c` commits, and pg_duckdb main/PR #1072 fail to build against beta4 headers. A `git merge-file` of PG's `REL_19_BETA4` `ruleutils.c` into the vendored copy applies conflict-free and compiles.
-- No pgEdge PG 19 image exists yet. The public release channel (RPM/deb) ships PG 19 beta packages, but `lolor_19` is missing, and the minimal image flavor requires it.
-- PR #89 (pg19-support) is stale: it predates `coldfront_planner`, conflicts with `main`, and its regress `.out` files are outdated.
-- PG 19 renames some `EXPLAIN` plan nodes (`InitPlan 1` → `InitPlan expr_1`), affecting the `cte_on_insert`, `param_cold_via_plpgsql`, `cold_write_json_agg` and `tiered_insert_single_pass` regress tests.
-
-**DuckDB 2.0 (Cyanoptera)** (as of 2026-10-04; stable projected second half of October 2026):
-- pg_duckdb has zero 2.0 work: latest release is v1.1.1, `main` still builds DuckDB v1.5.4, and there is no 2.0 issue, PR or branch upstream.
-- duckdb-iceberg's 2.0-line commit path is rewritten (a retry loop with `RefreshFromCatalog` firing reactively after a 409, rather than proactively before the first attempt). Our bakery patch's anchors (`RefreshExistingManifestList`, `GetTransactionRequest`) no longer exist there — the proactive pre-commit refresh needs reimplementing, not dropping.
-- Two of our interop patches (manifest-list `format-version`, lowercase parquet `file_format`) are still needed against the 2.0-line `main`.
-- The DuckDB temp-spill collision above (`duckdb#15173`, `pg_duckdb#887`) is fixed on the 2.0 line: spill files are instance-qualified, so the per-backend temp directory stops being a correctness requirement once the stack moves to 2.0.
-- Partitioned `INSERT` and `CREATE TABLE ... PARTITIONED BY (...)` already work at our current `ICEBERG_REF`; `docs/architecture_guides/index.md` and the extension's partition-column notice calling this unsupported are stale and should be corrected independently of the 2.0 move.
-
-**DuckDB 1.5.6 (`v1.5-variegata` repin)** (checked 2026-10-04 at head `5dcf5070`): moving to the branch head forces a DuckDB newer than 1.5.4 for the whole stack — pg_duckdb loads extensions only for its exact DuckDB version, and pg_duckdb PR #1071 bumps to 1.5.5 while nothing upstream has tried 1.5.6 yet. All five `docker/iceberg-*-v15.patch` files still apply cleanly at the head and none of their fixes have landed upstream; `referenced_data_file` is still reader-only and `RETURNING` on a cold `INSERT`/`UPDATE`/`DELETE`/`MERGE` is still refused. The gains are vended-credential refresh, equality-delete scans with extra columns, truncated UTF-8 string bounds, an Azure SAS endpoint-suffix fix, and a `write.metadata.metrics` backport — treat a repin as a DuckDB stack move (base republish, full matrix), not a quick ref bump.
-
 ## Releases
 - Version scheme — two independent namespaces:
   - Release tags use 3-part SemVer (`vMAJOR.MINOR.PATCH`, e.g. `v1.0.0`). This is required, not stylistic: ColdFront is a Go module (`github.com/pgedge/coldfront`), and the toolchain only treats full `vX.Y.Z` tags as releases — a 2-part `v1.0` tag yields pseudo-versions. Git tags, GitHub releases, container image tags, and the changelog all use this form. The patch field keeps a bugfix-only release (`v1.0.1`) distinct from a feature release (`v1.1.0`).

@@ -15,7 +15,7 @@
 #        * packaging/lakekeeper — Apache Iceberg REST Catalog, prebuilt binary
 #          (PG-independent, per-arch; needs glibc >= 2.34).
 #      pg_duckdb + duckdb-extensions keep their own version (1.5.4), lakekeeper
-#      its own (0.13.1); coldfront-bin + the extension track the release tag.
+#      its own (0.15.1); coldfront-bin + the extension track the release tag.
 #
 #      The duckdb-extensions are BUILD-ONCE per arch: build-duckdb-ext compiles
 #      them a single time on manylinux_2_28 (glibc 2.28 baseline → portable to
@@ -137,7 +137,7 @@ jobs:
             - name: Vet
               run: go vet ./...
             - name: Run GoReleaser
-              uses: goreleaser/goreleaser-action@3d82dc1587053cd8272fa3801faaebfc2e8a12ac # v7
+              uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
               with:
                   distribution: goreleaser
                   version: "~> v2"
@@ -331,7 +331,7 @@ jobs:
                   }
                   # Source-built components (their cells compile in-container).
                   # lakekeeper keeps its own version (empty -> common.sh default,
-                  # 0.13.1), like pg_duckdb + duckdb-extensions.
+                  # 0.15.1), like pg_duckdb + duckdb-extensions.
                   rpm_inc="$(jq -c -n \
                       --argjson a "$(tag_cells "$RPM_PGD" packaging/pg_duckdb '')" \
                       --argjson b "$(tag_cells "$RPM_CF"  packaging/coldfront "$TAG_VERSION")" \

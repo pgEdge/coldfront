@@ -1,5 +1,5 @@
 #!/bin/bash
-# ci/ops.sh — operational-hardening checks (beta scope). Run ONCE on a
+# ci/ops.sh — operational-hardening checks. Run ONCE on a
 # representative vanilla·tiered·s3 cell (hermetic SeaweedFS), not per matrix cell.
 #
 # Checks (incremental — graceful degradation + recovery first):
