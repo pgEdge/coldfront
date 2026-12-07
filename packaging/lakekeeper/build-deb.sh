@@ -16,8 +16,8 @@ case "$DEB_ARCH" in
 esac
 
 # Strip any '~pretag' for the release tag/URL: LAKEKEEPER_VERSION carries it for
-# the deb package version (e.g. 0.13.1~test1), but the GitHub release tag is the
-# clean upstream version (v0.13.1).
+# the deb package version (e.g. 0.15.1~test1), but the GitHub release tag is the
+# clean upstream version (v0.15.1).
 RELEASE_URL="https://github.com/lakekeeper/lakekeeper/releases/download/v${LAKEKEEPER_VERSION%%~*}"
 REPO_RAW="https://raw.githubusercontent.com/lakekeeper/lakekeeper/v${LAKEKEEPER_VERSION%%~*}"
 

@@ -50,7 +50,7 @@ services:
             retries: 20
 
     lakekeeper-migrate:
-        image: quay.io/lakekeeper/catalog:latest
+        image: quay.io/lakekeeper/catalog:v0.15.1
         command: migrate
         depends_on:
             lakekeeper-db:
@@ -61,7 +61,7 @@ services:
             LAKEKEEPER__PG_ENCRYPTION_KEY: deadbeefdeadbeefdeadbeefdeadbeef
 
     lakekeeper:
-        image: quay.io/lakekeeper/catalog:latest
+        image: quay.io/lakekeeper/catalog:v0.15.1
         command: serve
         depends_on:
             lakekeeper-migrate:

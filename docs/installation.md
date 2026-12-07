@@ -36,7 +36,7 @@ following:
 - `pg_config` and the PostgreSQL server development headers.
 - The libpq client headers and library (`libpq-dev` or `libpq-devel`).
 - `make` and `gcc`.
-- Go 1.26.10 or later (pinned in
+- Go 1.26.11 or later (pinned in
   [go.mod](https://github.com/pgEdge/ColdFront/blob/main/go.mod)), to build the
   archiver and the partitioner; `make build` produces `./bin/archiver` and
   `./bin/partitioner`.
@@ -283,7 +283,7 @@ Before you build ColdFront on Docker, make sure that you have the following:
 - Network access to GitHub, ghcr.io, quay.io, curl.se, and the distribution's
   RPM repositories.
 - A few GB of disk space and RAM, and 30 to 60 minutes for the base compile.
-- Go 1.26.10 or later (pinned in
+- Go 1.26.11 or later (pinned in
   [go.mod](https://github.com/pgEdge/ColdFront/blob/main/go.mod)) and `make`,
   to build the archiver and the partitioner; `make build` produces
   `./bin/archiver` and `./bin/partitioner`.

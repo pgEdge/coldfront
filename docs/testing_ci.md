@@ -21,7 +21,7 @@ following:
 
 - Git and a clone of the ColdFront repository; run the gate from the top
   directory of the clone.
-- Go 1.26.10 or later, golangci-lint v2.12.2 (the version CI installs; the
+- Go 1.26.11 or later, golangci-lint v2.12.2 (the version CI installs; the
   repository's `.golangci.yml` uses the v2 format), and `make`, for the Go
   checks, the unit tests, and the build. `make test` runs the tests with the
   race detector, which needs cgo, so on Linux the host also needs a C compiler

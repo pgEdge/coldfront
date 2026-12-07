@@ -94,5 +94,8 @@ exit 0
 %{_datadir}/pgedge-%{sname}/%{sname}-sbom.json.asc
 
 %changelog
+* Mon Dec 07 2026 pgEdge Build Team <support@pgedge.com> - 0.15.1-1
+- Update to Lakekeeper 0.15.1
+
 * Mon Jul 06 2026 pgEdge Build Team <support@pgedge.com> - 0.13.1-1
 - Initial package of Lakekeeper (Apache Iceberg REST Catalog) from the upstream prebuilt binary
