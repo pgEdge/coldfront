@@ -14,7 +14,10 @@ override_dh_auto_build:
 	USE_PGXS=1 dh_auto_build -- -j4 with_llvm=no
 
 override_dh_auto_install:
-	USE_PGXS=1 dh_auto_install -- with_llvm=no
+	# pg_duckdb's install-duckdb target copies libduckdb.so into $(PG_LIB)
+	# without depending on PGXS installdirs, so a parallel install races the
+	# mkdir and intermittently fails with "invalid target". Install serially.
+	USE_PGXS=1 dh_auto_install --no-parallel -- with_llvm=no
 
 override_dh_auto_test:
 	# pg_duckdb's `make check` drives a full regression harness that needs a
