@@ -25,6 +25,9 @@ Thanks for your interest in improving ColdFront.
 
 ## Commits & pull requests
 
+- Before you work on an issue, confirm that it has no assignee and that no open
+  pull request addresses it. Then comment on the issue to say that you are
+  working on it. Maintainers close duplicate pull requests without review.
 - Short, imperative, one-line commit messages — `fix:` / `feat:` / `build:` /
   `deps:` / `refactor:` / `test:` / `docs:`, or a plain verb.
 - Open the PR against `main` and complete the
