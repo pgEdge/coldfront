@@ -290,6 +290,18 @@ static bool  coldfront_async_downgrade_warned = false;
 static post_parse_analyze_hook_type prev_post_parse_analyze_hook = NULL;
 static planner_hook_type            prev_planner_hook            = NULL;
 
+/* PostgreSQL 19 passes the planner hook the EXPLAIN state as a last argument,
+ * and the parse-analyze hook a const JumbleState. */
+#if PG_VERSION_NUM >= 190000
+#define CF_PLANNER_ES_PARAM , ExplainState *es
+#define CF_PLANNER_ES       , es
+#define CF_JUMBLE_CONST     const
+#else
+#define CF_PLANNER_ES_PARAM
+#define CF_PLANNER_ES
+#define CF_JUMBLE_CONST
+#endif
+
 /* Previous ProcessUtility_hook (pg_duckdb's, since coldfront loads after it). */
 static ProcessUtility_hook_type prev_process_utility_hook = NULL;
 
@@ -895,10 +907,9 @@ static const CfSubst cf_write_subst[] = {
     { "::vector",                      "::FLOAT[]",     true  },
     { "::halfvec",                     "::FLOAT[]",     true  },
     /* The read rewrite calls DuckDB's JSON functions through pg_duckdb's
-     * declarations, whose argument type is pg_duckdb's json type; DuckDB knows
-     * that type by its own name only. PostgreSQL 17 and later quote the name. */
-    { "::duckdb.\"json\"",             "::json",        false },
-    { "::duckdb.json",                 "::json",        false },
+     * declarations, whose argument type is pg_duckdb's duckdb.any_json; DuckDB
+     * knows that type as json. */
+    { "::duckdb.any_json",             "::json",        false },
     { "jsonb_build_array(",            "json_array(",   false },
     { "to_jsonb(",                     "to_json(",      false },
 };
@@ -5906,7 +5917,7 @@ cf_own_duckdb_temp_dir(void)
  */
 static void
 coldfront_post_parse_analyze(ParseState *pstate, Query *query,
-                              JumbleState *jstate)
+                              CF_JUMBLE_CONST JumbleState *jstate)
 {
     TieredViewInfo   info, nested_info;
     char            *new_sql;
@@ -7811,81 +7822,6 @@ fold_params_mutator(Node *node, void *ctx)
     return expression_tree_mutator(node, fold_params_mutator, ctx);
 }
 
-/* True for a plan that reads through pg_duckdb's scan node: the node alone, or
- * under the Material a scrollable cursor gets. */
-static bool
-cf_is_duckdb_plan(Plan *plan)
-{
-    if (plan != NULL && IsA(plan, Material))
-        plan = outerPlan(plan);
-    return plan != NULL && IsA(plan, CustomScan) &&
-           strcmp(((CustomScan *) plan)->methods->CustomName, "DuckDBScan") == 0;  /* nosemgrep */
-}
-
-/*
- * A read DuckDB runs returns a jsonb value as json, and a jsonb[] as json[]:
- * pg_duckdb (c04e6a2) maps DuckDB's JSON to json alone and its scan cannot
- * produce a jsonb. Where the query's column is jsonb or jsonb[], a Result node
- * above the scan casts it, so PostgreSQL receives the type the caller's SQL has.
- * The cast cannot sit in the scan's own target list: pg_duckdb describes the
- * scan's result by its scan tuple, so the column would still be json. A scroll
- * cursor's Material stays above the Result: EXPLAIN resolves a node's columns
- * through the plan below it, and only the scan resolves its own.
- */
-static void
-cf_return_jsonb(Query *parse, PlannedStmt *stmt)
-{
-    Plan     *top   = stmt->planTree;
-    Plan     *scan  = IsA(top, Material) ? outerPlan(top) : top;
-    List     *tlist = NIL;
-    ListCell *lq    = list_head(parse->targetList);
-    ListCell *lp;
-    bool      cast  = false;
-    Result   *res;
-
-    foreach(lp, scan->targetlist)
-    {
-        TargetEntry *pt  = lfirst_node(TargetEntry, lp);
-        Node        *col = (Node *) makeVarFromTargetEntry(OUTER_VAR, pt);
-        Oid          want;
-
-        while (lq != NULL && lfirst_node(TargetEntry, lq)->resjunk)
-            lq = lnext(parse->targetList, lq);
-        if (lq == NULL)
-            return;
-        want = exprType((Node *) lfirst_node(TargetEntry, lq)->expr);
-        if ((want == JSONBOID && exprType(col) == JSONOID) ||
-            (want == JSONBARRAYOID && exprType(col) == JSONARRAYOID))
-        {
-            col  = cf_cast_via_io(col, want);
-            cast = true;
-        }
-        tlist = lappend(tlist, makeTargetEntry((Expr *) col, pt->resno, pt->resname, false));
-        lq    = lnext(parse->targetList, lq);
-    }
-    if (!cast)
-        return;
-    res = makeNode(Result);
-    res->plan.targetlist   = tlist;
-    res->plan.lefttree     = scan;
-    res->plan.startup_cost = scan->startup_cost;
-    res->plan.total_cost   = scan->total_cost;
-    res->plan.plan_rows    = scan->plan_rows;
-    res->plan.plan_width   = scan->plan_width;
-    if (top == scan)
-    {
-        stmt->planTree = (Plan *) res;
-        return;
-    }
-    top->targetlist = NIL;
-    foreach(lp, tlist)
-        top->targetlist = lappend(top->targetlist,
-                                  makeTargetEntry((Expr *) makeVarFromTargetEntry(OUTER_VAR, lfirst(lp)),
-                                                  lfirst_node(TargetEntry, lp)->resno,
-                                                  lfirst_node(TargetEntry, lp)->resname, false));
-    outerPlan(top) = (Plan *) res;
-}
-
 /* True if the query, at any level, reads a table pg_duckdb keeps in DuckDB or calls
  * a function or aggregate pg_duckdb declares (ctx: its extension OID): in FROM, a
  * cold read's duckdb.query or read_parquet; in an expression, the read rewrite's
@@ -7941,10 +7877,10 @@ cf_runs_in_duckdb(Query *query)
 
 static PlannedStmt *
 cf_next_planner(Query *parse, const char *query_string, int cursor_options,
-                ParamListInfo bound_params)
+                ParamListInfo bound_params CF_PLANNER_ES_PARAM)
 {
-    return prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params)
-                             : standard_planner(parse, query_string, cursor_options, bound_params);
+    return prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params CF_PLANNER_ES)
+                             : standard_planner(parse, query_string, cursor_options, bound_params CF_PLANNER_ES);
 }
 
 /* Whether the expression calls coldfront._exec_dual_cold. */
@@ -7988,11 +7924,10 @@ is_dual_tier_write(Query *parse)
 
 static PlannedStmt *
 coldfront_planner(Query *parse, const char *query_string, int cursor_options,
-                  ParamListInfo bound_params)
+                  ParamListInfo bound_params CF_PLANNER_ES_PARAM)
 {
-    PlannedStmt *stmt;
-    bool         reads = parse->commandType == CMD_SELECT && coldfront_registry_present() &&
-                         query_reads_tiered_view(parse);
+    bool reads = parse->commandType == CMD_SELECT && coldfront_registry_present() &&
+                 query_reads_tiered_view(parse);
 
     /* A dual-tier write writes both tiers, so clear pg_duckdb's mixed-write
      * guard for this transaction (GUC_ACTION_LOCAL resets it at tx end) before
@@ -8031,7 +7966,7 @@ coldfront_planner(Query *parse, const char *query_string, int cursor_options,
 
                 if (bound_params == NULL)
                 {
-                    PlannedStmt *generic = standard_planner(parse, query_string, cursor_options, NULL);
+                    PlannedStmt *generic = standard_planner(parse, query_string, cursor_options, NULL CF_PLANNER_ES);
 
                     generic->planTree->total_cost = CF_GENERIC_PLAN_COST;
                     return generic;
@@ -8043,10 +7978,7 @@ coldfront_planner(Query *parse, const char *query_string, int cursor_options,
             parse = (Query *) cf_json_builder_mutator((Node *) parse, &jc);
         }
     }
-    stmt = cf_next_planner(parse, query_string, cursor_options, bound_params);
-    if (reads && cf_is_duckdb_plan(stmt->planTree))
-        cf_return_jsonb(parse, stmt);
-    return stmt;
+    return cf_next_planner(parse, query_string, cursor_options, bound_params CF_PLANNER_ES);
 }
 
 void

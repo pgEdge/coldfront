@@ -136,10 +136,10 @@ host    all             all             0.0.0.0/0               trust
 host    replication     all             0.0.0.0/0               trust
 EOF
 
-    # Place the patched duckdb-iceberg + avro into DuckDB's per-data-dir
-    # extension cache so pg_duckdb loads them (autoinstall is off, allow_unsigned
-    # is on). The version/platform subpath is pinned in lockstep with the
-    # iceberg-builder's OVERRIDE_GIT_DESCRIBE. See DUCKDB_1.5_PATCHED.md.
+    # Place the patched duckdb-iceberg + avro, and httpfs, into DuckDB's
+    # per-data-dir extension cache so pg_duckdb loads them (autoinstall is off,
+    # allow_unsigned is on). The version/platform subpath is pinned in lockstep
+    # with the iceberg-builder's OVERRIDE_GIT_DESCRIBE.
     if [ -f /opt/coldfront/iceberg/iceberg.duckdb_extension ]; then
         # COLDFRONT_DUCKDB_PLATFORM is baked into the image (linux_<arch>). The
         # fallback derives it from the running arch so it never silently points at
@@ -149,15 +149,17 @@ EOF
             aarch64) _cf_default_platform=linux_arm64 ;;
             *)       _cf_default_platform="linux_$(uname -m)" ;;
         esac
-        EXTDIR="$PGDATA/pg_duckdb/extensions/${COLDFRONT_DUCKDB_VERSION:-v1.5.4}/${COLDFRONT_DUCKDB_PLATFORM:-$_cf_default_platform}"
+        EXTDIR="$PGDATA/pg_duckdb/extensions/${COLDFRONT_DUCKDB_VERSION:-v2.0.1}/${COLDFRONT_DUCKDB_PLATFORM:-$_cf_default_platform}"
         mkdir -p "$EXTDIR"
         cp /opt/coldfront/iceberg/iceberg.duckdb_extension "$EXTDIR/iceberg.duckdb_extension"
         cp /opt/coldfront/iceberg/avro.duckdb_extension    "$EXTDIR/avro.duckdb_extension"
-        # azure ext (Azure ADLS cold tier) ships in the 1.5.x image. The [ -f ]
+        # httpfs: pg_duckdb 1.2.3 loads it as an extension, not from libduckdb.
+        cp /opt/coldfront/iceberg/httpfs.duckdb_extension  "$EXTDIR/httpfs.duckdb_extension"
+        # azure ext (Azure ADLS cold tier) ships in the image. The [ -f ]
         # guard is defensive (kept harmless even though it is always present now).
         [ -f /opt/coldfront/iceberg/azure.duckdb_extension ] && \
             cp /opt/coldfront/iceberg/azure.duckdb_extension "$EXTDIR/azure.duckdb_extension"
-        # postgres_scanner ('postgres' ext) — shipped in the 1.5.x image so
+        # postgres_scanner ('postgres' ext) — shipped in the image so
         # install_extension('postgres') (pglocal write path) resolves it locally
         # instead of downloading from extensions.duckdb.org.
         [ -f /opt/coldfront/iceberg/postgres_scanner.duckdb_extension ] && \

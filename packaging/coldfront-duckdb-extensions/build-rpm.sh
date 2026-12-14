@@ -28,7 +28,7 @@ prepare() {
   else
     # ---- local / fallback path: build from source in this container ----
     echo "No prebuilt extensions staged — building from source in-cell."
-    # DuckDB 1.5.4's extensions (e.g. postgres_scanner) need a modern C++ compiler:
+    # DuckDB's extensions (e.g. postgres_scanner) need a modern C++ compiler:
     # EL9's native gcc 11 rejects them, so use gcc-toolset-14 (gcc 14, as the docker
     # recipe does); EL10 ships gcc 14 natively. libasan/libubsan: the
     # extension_configuration phase builds a Debug binary that links ASan.

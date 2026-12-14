@@ -7,6 +7,7 @@
 %global _build_id_links none
 
 Name:		pgedge-%{pkgname}_%{pgmajorversion}
+Epoch:		%{pg_duckdb_epoch}
 Version:	%{pg_duckdb_version}
 Release:	%{pg_duckdb_buildnum}%{?dist}
 Summary:	DuckDB analytics engine embedded in PostgreSQL
@@ -16,7 +17,7 @@ URL:		https://github.com/duckdb/pg_duckdb
 # submodule (pinned by the pg_duckdb commit; GitHub auto-tarballs omit submodules).
 Source0:	%{sname}-%{version}.tar.gz
 # curl source, built and used at BUILD TIME ONLY on el9 (system libcurl 7.76 is
-# too old to compile the DuckDB 1.5.x httpfs, which needs the curl >= 7.77 macro
+# too old to compile DuckDB's httpfs, which needs the curl >= 7.77 macro
 # CURLSSLOPT_AUTO_CLIENT_CERT). Not shipped: the built .so references only the
 # libcurl.so.4 soname + standard symbols that el9's 7.76 already provides, so at
 # runtime the native system libcurl resolves it. el10 builds against system curl.
@@ -110,5 +111,9 @@ install -p -m 0644 %{_builddir}/%{sname}-%{version}/%{sname}-sbom.json.asc %{bui
 %{pginstdir}/sbom/%{sname}-sbom.json.asc
 
 %changelog
+* Mon Dec 14 2026 pgEdge Build Team <support@pgedge.com> - 1:1.2.3-1
+- pg_duckdb 1.2.3 (DuckDB 2.0.1). Epoch 1 sorts it above the 1.5.4 packages,
+  which were versioned after DuckDB.
+
 * Tue Jun 30 2026 Muhammad Aqeel <muhammad.aqeel@pgedge.com> - 1.5.4-1
 - ColdFront build of pgEdge pg_duckdb (DuckDB 1.5.4, pg_duckdb PR #1025)

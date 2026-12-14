@@ -1,0 +1,67 @@
+# iceberg-bakery-aware-commit-refresh-v20.patch
+#
+# Applies to: duckdb-iceberg @ f979b5b2 (the ref DuckDB v2.0.1 pins), DuckDB
+# v2.0.1.
+#
+# The problem: with coldfront.iceberg_async_parquet on, ColdFront stages an
+# append before it takes the table's claim and holds the claim only for the
+# commit. Staging caches the head the write was staged against: its manifest
+# list (IcebergTransactionData::existing_manifest_list) and the metadata whose
+# head the commit asserts (assert-ref-snapshot-id). When a peer commits to the
+# table in between, the first commit attempt asserts a stale head and
+# Lakekeeper answers 409. Stock duckdb-iceberg refreshes only after that 409
+# (IcebergTransaction::RefreshRetryTables) and then retries.
+#
+# The fix: run the same refresh once before the first attempt, at the top of
+# IcebergTransaction::DoTableUpdates, which pg_duckdb calls at PostgreSQL's
+# PRE_COMMIT while ColdFront holds the claim, and before DoTableUpdates picks
+# the multi-table or the single-table commit. RefreshRetryTables reloads each
+# table that adds a snapshot from the catalog (IcebergTable::
+# RefreshFromCatalog) and refuses a table whose UUID, schema, partition spec or
+# sort order has changed, as it does on a retry. Clearing the cached manifest
+# list makes IcebergCommitState::LoadExistingManifests read the manifest list
+# of the refreshed head, which is what a retry stages from. The first attempt
+# then asserts the live head and keeps every manifest a peer committed, so it
+# cannot conflict while the claim is held.
+#
+# A table this transaction creates (has_assert_create) is not in the catalog
+# yet and is skipped, as is a table that adds no snapshot. The emitted
+# sequence (claim, refresh, commit POST, release) is the RestampPatch step of
+# docs/formal/Bakery.tla.
+#
+# With iceberg_use_metadata_log off, which ColdFront sets,
+# IcebergTable::Copy accepts the latest metadata and never rewinds a table to
+# the transaction start, so a writer queued behind the first commit into a
+# never-written table needs nothing more.
+#
+diff --git a/src/catalog/rest/transaction/iceberg_transaction.cpp b/src/catalog/rest/transaction/iceberg_transaction.cpp
+index 2030b890..e4fb4030 100644
+--- a/src/catalog/rest/transaction/iceberg_transaction.cpp
++++ b/src/catalog/rest/transaction/iceberg_transaction.cpp
+@@ -575,6 +575,26 @@ void IcebergTransaction::DoTableUpdates(IcebergTransactionAlterUpdate &alter_upd
+ 	if (!alter_update.HasUpdates()) {
+ 		return;
+ 	}
++	//! ColdFront bakery-aware commit refresh. ColdFront stages an append before it
++	//! takes the table's claim and holds the claim from here until COMMIT, so no
++	//! other ColdFront writer can move the table's head until this commit is done.
++	//! Bring each table that adds a snapshot to the head the catalog has now, as a
++	//! retry after a 409 does, and drop the manifest list cached from the head the
++	//! write was staged against, so staging reads the live one. The first attempt
++	//! then asserts the live head and keeps every manifest a peer committed.
++	//! A table this transaction creates is not in the catalog yet and is skipped.
++	unordered_set<string> refresh_tables;
++	for (auto &entry : alter_update.updated_tables) {
++		auto &table_info = entry.second.get();
++		if (table_info.HasTransactionUpdates() && !table_info.transaction_data->has_assert_create &&
++		    !table_info.transaction_data->alters.empty()) {
++			refresh_tables.insert(entry.first);
++		}
++	}
++	RefreshRetryTables(alter_update, refresh_tables, context);
++	for (auto &table_key : refresh_tables) {
++		alter_update.updated_tables.at(table_key).get().transaction_data->existing_manifest_list.clear();
++	}
+ 	if (CanUseMultiTableCommit(alter_update)) {
+ 		DoMultiTableCommitUpdates(alter_update, context);
+ 	} else {

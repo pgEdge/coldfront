@@ -1,0 +1,43 @@
+# iceberg-manifest-list-format-version-v20.patch
+#
+# Applies to: duckdb-iceberg @ f979b5b2 (the ref DuckDB v2.0.1 pins), DuckDB
+# v2.0.1.
+#
+# Cross-engine interop patch, with iceberg-data-file-format-v20.patch.
+#
+# Problem: the manifest-list Avro writer (manifest_list::WriteToFile) emits v2
+# manifest_file entries but does not tag the Avro file with a "format-version"
+# metadata key, while the manifest writer (iceberg_manifest.cpp) tags its
+# files. Strict Apache readers (iceberg-go, PyIceberg, Spark) decide a manifest
+# list's version from that key, default to v1 when it is absent, then
+# cross-check it against the v2 manifest files and reject the table:
+#   "manifest file's 'format-version' metadata indicates version 2, but entry
+#    from manifest list indicates version 1"
+# The ColdFront compactor (cmd/compactor, apache/iceberg-go) then cannot read
+# a table pg_duckdb wrote.
+#
+# Fix: add the spec-optional "format-version" key to the manifest list Avro
+# metadata, from table_metadata.iceberg_version, in the one writer every
+# commit uses.
+#
+# Inert to duckdb-iceberg's own reads: its manifest-list reader takes the
+# version from the table metadata.
+#
+diff --git a/src/core/metadata/manifest/iceberg_manifest_list.cpp b/src/core/metadata/manifest/iceberg_manifest_list.cpp
+index b4620afb..8b0f5f30 100644
+--- a/src/core/metadata/manifest/iceberg_manifest_list.cpp
++++ b/src/core/metadata/manifest/iceberg_manifest_list.cpp
+@@ -854,6 +854,13 @@ void WriteToFile(const IcebergTableMetadata &table_metadata, const IcebergManife
+ 	copy_info.options["root_name"].push_back(Value("manifest_file"));
+ 	copy_info.options["field_ids"].push_back(Value::STRUCT(metadata.field_ids));
+ 	copy_info.options["SANITIZE_FIELD_NAMES"].push_back(Value::BOOLEAN(true));
++	//! The spec-optional format-version key: strict Apache readers (iceberg-go,
++	//! PyIceberg, Spark) read a manifest list without it as v1 and then reject its
++	//! v2 manifest files. duckdb-iceberg's own reader takes the version from the
++	//! table metadata.
++	child_list_t<Value> avro_metadata;
++	avro_metadata.emplace_back("format-version", std::to_string(table_metadata.iceberg_version));
++	copy_info.options["metadata"].push_back(Value::STRUCT(std::move(avro_metadata)));
+ 
+ 	//! write.manifest.compression-codec: let the Avro COPY writer emit the codec natively.
+ 	//! "null" is the COPY default (uncompressed), so only set the option for a compressing codec.

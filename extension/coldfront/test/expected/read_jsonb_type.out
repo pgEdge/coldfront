@@ -708,10 +708,10 @@ END $$;
 NOTICE:  received: doc=jsonb cast=jsonb arrow=jsonb object=jsonb
 NOTICE:  received: jsonb_agg=jsonb json_agg=json
 NOTICE:  received: array_agg=jsonb[] array_agg_arrow=jsonb[]
--- pg_duckdb (c04e6a2) alone returns a jsonb column as json: _jdocs is a heap
--- table no view is registered for, so coldfront leaves the read to it. The read
--- returns json for as long as coldfront's cast above the scan (cf_return_jsonb)
--- is needed.
+-- pg_duckdb (1.2.3) casts each result column of a read it runs to the type
+-- PostgreSQL derived for it, which is what returns a jsonb column as jsonb from
+-- every read above: _jdocs is a heap table no view is registered for, so
+-- coldfront leaves the read to pg_duckdb alone.
 SET duckdb.force_execution = true;
 DO $$
 DECLARE r record;
@@ -719,7 +719,7 @@ BEGIN
   SELECT doc INTO r FROM public._jdocs WHERE id = 1;
   RAISE NOTICE 'pg_duckdb alone returns: %', pg_typeof(r.doc);
 END $$;
-NOTICE:  pg_duckdb alone returns: json
+NOTICE:  pg_duckdb alone returns: jsonb
 RESET duckdb.force_execution;
 RESET duckdb.unsafe_allow_execution_inside_functions;
 CREATE TABLE public.jdocs_copy AS SELECT id, doc FROM public.jdocs;
@@ -886,8 +886,7 @@ HINT:  This statement runs in DuckDB, which compares the jsonb they hold by its 
 SELECT id FROM public.jdocs WHERE ARRAY[doc] = ANY (SELECT ARRAY['{"k": 2}'::jsonb]);
 ERROR:  coldfront: = on an array or a row that holds jsonb is not supported on a tiered or decoupled view
 HINT:  This statement runs in DuckDB, which compares the jsonb they hold by its text. Compare the jsonb values one by one.
--- A scroll cursor reads the rows in both directions, and its EXPLAIN runs with
--- the cast above the scan.
+-- A scroll cursor reads the rows in both directions, and its EXPLAIN runs.
 BEGIN;
 DECLARE jc SCROLL CURSOR FOR SELECT id, doc FROM public.jdocs ORDER BY id;
 DECLARE hc SCROLL CURSOR FOR SELECT id, doc FROM public._jdocs ORDER BY id;

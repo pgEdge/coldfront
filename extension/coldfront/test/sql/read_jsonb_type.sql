@@ -421,10 +421,10 @@ BEGIN
   SELECT array_agg(doc ORDER BY id) AS arr, array_agg(doc -> 'k' ORDER BY id) AS arrow INTO r FROM public.jdocs;
   RAISE NOTICE 'received: array_agg=% array_agg_arrow=%', pg_typeof(r.arr), pg_typeof(r.arrow);
 END $$;
--- pg_duckdb (c04e6a2) alone returns a jsonb column as json: _jdocs is a heap
--- table no view is registered for, so coldfront leaves the read to it. The read
--- returns json for as long as coldfront's cast above the scan (cf_return_jsonb)
--- is needed.
+-- pg_duckdb (1.2.3) casts each result column of a read it runs to the type
+-- PostgreSQL derived for it, which is what returns a jsonb column as jsonb from
+-- every read above: _jdocs is a heap table no view is registered for, so
+-- coldfront leaves the read to pg_duckdb alone.
 SET duckdb.force_execution = true;
 DO $$
 DECLARE r record;
@@ -496,8 +496,7 @@ DROP DOMAIN public.jdom;
 SELECT id FROM public.jdocs WHERE ARRAY[doc] = ARRAY['{"k": 2}'::jsonb];
 SELECT id FROM public.jdocs WHERE ARRAY[doc] IS DISTINCT FROM ARRAY['{"k": 2}'::jsonb];
 SELECT id FROM public.jdocs WHERE ARRAY[doc] = ANY (SELECT ARRAY['{"k": 2}'::jsonb]);
--- A scroll cursor reads the rows in both directions, and its EXPLAIN runs with
--- the cast above the scan.
+-- A scroll cursor reads the rows in both directions, and its EXPLAIN runs.
 BEGIN;
 DECLARE jc SCROLL CURSOR FOR SELECT id, doc FROM public.jdocs ORDER BY id;
 DECLARE hc SCROLL CURSOR FOR SELECT id, doc FROM public._jdocs ORDER BY id;

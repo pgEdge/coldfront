@@ -8,7 +8,7 @@
 # with --mesh so the mesh-only stories (cross-node visibility, bakery under
 # multi-node contention) run too. Lakekeeper is on its own dedicated Postgres.
 #
-# Usage: ci/topo/mesh.sh [--mode tiered|decoupled] [--pg 16|17|18] [--keep]
+# Usage: ci/topo/mesh.sh [--mode tiered|decoupled] [--pg 16|17|18|19] [--keep]
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"

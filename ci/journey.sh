@@ -31,7 +31,7 @@ source "$SCRIPT_DIR/lib.sh"
 
 HOST=""; MODE="tiered"; MESH=0; PEERS=""; STANDBY=""
 DB_IP=""; SW_IP=""; LK_IP=""
-# Cold-store backend: s3 (default) or azure (ADLS Gen2, DuckDB 1.5.x stack). The
+# Cold-store backend: s3 (default) or azure (ADLS Gen2, DuckDB 2.0.1 stack). The
 # journey STORIES are storage-agnostic — only the secret call and the archiver
 # config block differ. Real azure creds come from env (never committed): the
 # connection string carries the shared key (AccountName=…;AccountKey=…).
@@ -2020,10 +2020,10 @@ EOSQL
     assert_err "TC-249: so is one numbered from 0" "can't be cast" \
         "$(q_may "$HOST" "INSERT INTO public.tcarr_dec VALUES (8, NULL, '[0:1]={1,2}', NULL);")"
     # TC-292: a bytea constant of a cold write is stored as its bytes. PostgreSQL
-    # spells one '\x0102ff', which DuckDB v1.5.4 reads as the byte 01 and the
+    # spells one '\x0102ff', which DuckDB v2.0.1 reads as the byte 01 and the
     # characters 02ff, so ColdFront writes every byte escaped. When the first
     # check fails, DuckDB reads PostgreSQL's form and that rewrite goes.
-    assert_eq "TC-292: DuckDB v1.5.4 reads the hex form of PostgreSQL as other bytes" "0130326666" \
+    assert_eq "TC-292: DuckDB v2.0.1 reads the hex form of PostgreSQL as other bytes" "0130326666" \
         "$(q "$HOST" "SELECT r['h'] FROM duckdb.query(\$\$SELECT hex('\\x0102ff'::BLOB) AS h\$\$) r;")"
     q "$HOST" "SELECT coldfront.create_iceberg_table('public','tcbin_dec','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"b\",\"type\":\"bytea\"},{\"name\":\"bs\",\"type\":\"bytea[]\"}]'::jsonb);" >/dev/null
     q "$HOST" "INSERT INTO public.tcbin_dec VALUES (1, '\\x0102ff', ARRAY['\\x00ff'::bytea, '\\x'::bytea, NULL]), (2, '\\x', '{\"\\\\x0102ff\",\"\\\\x\",NULL}');" >/dev/null
@@ -2038,7 +2038,7 @@ EOSQL
     assert_eq "TC-292: a constant written under bytea_output = escape is the same bytes" '\x0102ff' \
         "$(q "$HOST" "SELECT b FROM public.tcbin_dec WHERE id = 4;")"
     # TC-294: a numeric constant of a cold write is PostgreSQL's value. DuckDB
-    # v1.5.4 reads numeric with no typmod as DECIMAL(18,3), the type PostgreSQL
+    # v2.0.1 reads numeric with no typmod as DECIMAL(18,3), the type PostgreSQL
     # spells for a negative constant and for one with no decimal point.
     q "$HOST" "SELECT coldfront.create_iceberg_table('public','tcnum_dec','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"n\",\"type\":\"numeric(20,5)\"},{\"name\":\"big\",\"type\":\"numeric(38,0)\"},{\"name\":\"ns\",\"type\":\"numeric(20,5)[]\"},{\"name\":\"hs\",\"type\":\"numeric(38,30)[]\"},{\"name\":\"h38\",\"type\":\"numeric(38,38)\"},{\"name\":\"h38s\",\"type\":\"numeric(38,38)[]\"}]'::jsonb);" >/dev/null
     q "$HOST" "INSERT INTO public.tcnum_dec VALUES (1, -1.23456, 100000000000000000000, ARRAY[-1.23456, NULL]), (2, -0.00001, -12345678901234567890123456789012345678, '{-1.23456}');" >/dev/null
@@ -2950,7 +2950,7 @@ require_compactor() {
 # ───────────────────────────────────────────────────────────────────────────
 story_compaction() {
     # The manifest-list format-version interop patch (docker/iceberg-manifest-list-
-    # format-version-v15.patch) tags the manifest list Avro with the table's
+    # format-version-v20.patch) tags the manifest list Avro with the table's
     # format-version, so apache/iceberg-go reads the (v2) manifests instead of
     # defaulting to v1 and rejecting them at PlanFiles (manifest.go:629). This live
     # story validates that fix end-to-end.
@@ -8294,7 +8294,7 @@ story_duckdb_temp_dirs() {
 # ───────────────────────────────────────────────────────────────────────────
 # Story (vanilla, SeaweedFS-backed): a manifest missing from the object store
 # fails the read with the store's error and leaves the backend alive
-# (docker/iceberg-manifest-read-error-v15.patch). One manifest of an
+# (duckdb-iceberg 45f323eb, which f979b5b2 includes). One manifest of an
 # eight-manifest table is deleted through SeaweedFS's filer API, under which
 # the S3 bucket is stored.
 # ───────────────────────────────────────────────────────────────────────────
@@ -8697,8 +8697,8 @@ EOSQL
 # Story TC-186..TC-189: partitioned cold tables. create_iceberg_table takes
 # the partitioning as DuckDB's own PARTITIONED BY terms; one write fans out into
 # one data file per partition value; the month of a TIMESTAMPTZ is its UTC
-# month whatever the session's time zone (the iceberg-timestamptz-utc-
-# transforms-v15 patch: without it a New York session files the row under the
+# month whatever the session's time zone (duckdb-iceberg d3c3348271, which
+# f979b5b2 includes: without it a New York session files the row under the
 # previous month and a UTC month-bounded read prunes it away); a bad term is
 # refused before the table exists; and a month-bounded read skips the other
 # months' manifests. Both modes, on its own throwaway tables.
