@@ -82,9 +82,9 @@ func TestLoadTableErr_OtherErrorsPassThrough(t *testing.T) {
 }
 
 // deleteFile builds a position-delete manifest entry in the given partition,
-// with the given lower and upper file_path bounds under filePathBoundID (one
-// value is both).
-func deleteFile(t *testing.T, spec iceberg.PartitionSpec, path string, partition map[int]any, bounds ...string) iceberg.DataFile {
+// with the given lower and upper file_path bounds under field id id (one value
+// is both).
+func deleteFile(t *testing.T, spec iceberg.PartitionSpec, path string, partition map[int]any, id int, bounds ...string) iceberg.DataFile {
 	t.Helper()
 	b, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile,
 		partition, nil, nil, 1, 100)
@@ -92,8 +92,8 @@ func deleteFile(t *testing.T, spec iceberg.PartitionSpec, path string, partition
 		t.Fatal(err)
 	}
 	if len(bounds) > 0 {
-		b.LowerBoundValues(map[int][]byte{filePathBoundID: []byte(bounds[0])}).
-			UpperBoundValues(map[int][]byte{filePathBoundID: []byte(bounds[len(bounds)-1])})
+		b.LowerBoundValues(map[int][]byte{id: []byte(bounds[0])}).
+			UpperBoundValues(map[int][]byte{id: []byte(bounds[len(bounds)-1])})
 	}
 	return b.Build()
 }
@@ -128,7 +128,7 @@ func TestPlanFiles_ScopesPositionDeletesToPartition(t *testing.T) {
 	for _, list := range []int32{1, 2} {
 		dir := fmt.Sprintf("%s/data/list=%d/", tbl.Location(), list)
 		rd.AddRows(dataFile(t, spec, dir+"data.parquet", map[int]any{key: list}))
-		rd.AddDeletes(deleteFile(t, spec, dir+"deletes.parquet", map[int]any{key: list}, dir+"data.parquet"))
+		rd.AddDeletes(deleteFile(t, spec, dir+"deletes.parquet", map[int]any{key: list}, duckdbFilePathID, dir+"data.parquet"))
 	}
 	if err := rd.Commit(ctx); err != nil {
 		t.Fatalf("stage row delta: %v", err)
@@ -168,8 +168,8 @@ func TestPlanFiles_ScopesPositionDeletesToPartition(t *testing.T) {
 func TestKeptDeletes_KeepsADeleteFileThatAppliesToAFileLeftOut(t *testing.T) {
 	spec := *iceberg.UnpartitionedSpec
 	file := func(name string) string { return "s3://b/t/data/" + name + ".parquet" }
-	del := deleteFile(t, spec, "s3://b/t/data/deletes.parquet", nil, file("large"))
-	ofSmall := deleteFile(t, spec, "s3://b/t/data/deletes-s1.parquet", nil, file("s1"))
+	del := deleteFile(t, spec, "s3://b/t/data/deletes.parquet", nil, duckdbFilePathID, file("large"))
+	ofSmall := deleteFile(t, spec, "s3://b/t/data/deletes-s1.parquet", nil, duckdbFilePathID, file("s1"))
 	live := map[string]bool{}
 	task := func(name string) table.FileScanTask {
 		live[file(name)] = true
@@ -208,9 +208,13 @@ func TestNames(t *testing.T) {
 		{[]string{"s3://b/t/data/gone.parquet"}, true},
 		{nil, true},
 	} {
-		d := deleteFile(t, spec, "s3://b/t/data/deletes.parquet", nil, tc.bounds...)
-		if got := names(d, a, live); got != tc.want {
-			t.Errorf("bounds %q: names = %v, want %v", tc.bounds, got, tc.want)
+		// The bounds under the spec's id (duckdb-iceberg f979b5b2) or under
+		// duckdb-iceberg 5edc45f0's.
+		for _, id := range []int{specFilePathID, duckdbFilePathID} {
+			d := deleteFile(t, spec, "s3://b/t/data/deletes.parquet", nil, id, tc.bounds...)
+			if got := names(d, a, live); got != tc.want {
+				t.Errorf("bounds %q under %d: names = %v, want %v", tc.bounds, id, got, tc.want)
+			}
 		}
 	}
 }
@@ -240,7 +244,7 @@ func planFiles(t *testing.T, ctx context.Context, tbl *table.Table) []table.File
 
 // commitDeleteFile commits a position-delete file for rows pos of a data file the
 // way duckdb-iceberg 5edc45f0 does: with no referenced_data_file and the data
-// file's path as its file_path bounds under filePathBoundID, so PlanFiles
+// file's path as its file_path bounds under duckdbFilePathID, so PlanFiles
 // attaches it to every data file of its partition.
 func commitDeleteFile(t *testing.T, ctx context.Context, tbl *table.Table, dataFilePath string, pos ...int64) *table.Table {
 	t.Helper()
@@ -272,8 +276,8 @@ func commitDeleteFile(t *testing.T, ctx context.Context, tbl *table.Table, dataF
 	b, err := iceberg.NewDataFileBuilder(tbl.Spec(), iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile,
 		nil, nil, nil, int64(len(pos)), int64(buf.Len()))
 	check(err)
-	b.LowerBoundValues(map[int][]byte{filePathBoundID: []byte(dataFilePath)}).
-		UpperBoundValues(map[int][]byte{filePathBoundID: []byte(dataFilePath)})
+	b.LowerBoundValues(map[int][]byte{duckdbFilePathID: []byte(dataFilePath)}).
+		UpperBoundValues(map[int][]byte{duckdbFilePathID: []byte(dataFilePath)})
 	txn := tbl.NewTransaction()
 	rd := txn.NewRowDelta(nil)
 	rd.AddDeletes(b.Build())

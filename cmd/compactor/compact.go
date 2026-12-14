@@ -205,10 +205,15 @@ func wholeFiles(tasks []table.FileScanTask) ([]table.FileScanTask, map[string]bo
 	return files, live
 }
 
-// filePathBoundID is the field id under which duckdb-iceberg 5edc45f0 writes the
-// bounds of a position-delete file's file_path column. iceberg-go reads them
-// under 2147483546, the id the Iceberg spec gives that column.
-const filePathBoundID = 2147483646
+// The field ids under which a position-delete file's file_path bounds are
+// written: specFilePathID, the id the Iceberg spec gives that column, by
+// duckdb-iceberg f979b5b2 (DuckDB v2.0.1) and iceberg-go, and duckdbFilePathID
+// by duckdb-iceberg 5edc45f0 (DuckDB v1.5.4), whose delete files stay in a table
+// until a compaction rewrites their data files.
+const (
+	specFilePathID   = 2147483546
+	duckdbFilePathID = 2147483646
+)
 
 // names reports whether position-delete file d names the data file at path. A
 // delete file whose file_path bounds are equal and are the path of a data file
@@ -223,8 +228,12 @@ func names(d iceberg.DataFile, path string, live map[string]bool) bool {
 // namedPath returns the file_path bounds of position-delete file d, and whether
 // they are equal, so that they name a single data file.
 func namedPath(d iceberg.DataFile) (string, bool) {
-	lower, upper := d.LowerBoundValues()[filePathBoundID], d.UpperBoundValues()[filePathBoundID]
-	return string(lower), bytes.Equal(lower, upper)
+	for _, id := range []int{specFilePathID, duckdbFilePathID} {
+		if lower, ok := d.LowerBoundValues()[id]; ok {
+			return string(lower), bytes.Equal(lower, d.UpperBoundValues()[id])
+		}
+	}
+	return "", false
 }
 
 // liveBytes returns the part of a data file's size that its undeleted rows take,
