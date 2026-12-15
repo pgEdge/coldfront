@@ -540,8 +540,8 @@ EOSQL
     local M
     M=$(qf "$HOST" <<'EOSQL'
 CREATE TABLE iceonly_staging (id int, ts timestamptz, status text, data jsonb);
-INSERT INTO iceonly_staging VALUES (40, date_trunc('month', now()) + interval '11 hours', 'moved', 'null'),
-                                   (41, date_trunc('month', now()) + interval '11 hours 1 second', 'moved', NULL);
+INSERT INTO iceonly_staging VALUES (60, date_trunc('month', now()) + interval '11 hours', 'moved', 'null'),
+                                   (61, date_trunc('month', now()) + interval '11 hours 1 second', 'moved', NULL);
 WITH gone AS (DELETE FROM iceonly_staging RETURNING id, ts, status, data)
 INSERT INTO iceonly (id, ts, status, data) SELECT id, ts, status, data FROM gone;
 SELECT 'MOVED:' || (SELECT count(*) FROM iceonly_staging) || '|' || count(*) || '|'
