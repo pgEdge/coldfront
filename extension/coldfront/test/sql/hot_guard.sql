@@ -11,8 +11,8 @@ SET coldfront.warehouse = '';
 SET coldfront.lakekeeper_endpoint = '';
 SET coldfront.loopback_dsn = '';
 
--- The defect the NaN guard keeps out of the hot table. pg_duckdb (c04e6a2,
--- DuckDB v1.5.4) plans every read of a tiered view after its first archive and
+-- The defect the NaN guard keeps out of the hot table. pg_duckdb (v1.2.3,
+-- DuckDB v2.0.1) plans every read of a tiered view after its first archive and
 -- the archiver's bulk export, and its scan reads a numeric NaN as 0. When this
 -- output changes, pg_duckdb keeps or refuses NaN, and the NaN guard rests on
 -- DuckDB's postgres extension alone (ci/journey.sh TC-234).
@@ -97,7 +97,7 @@ SELECT coldfront._guard_hot_table('public._guarded_nan'::regclass);
 SELECT coldfront._validate_hot_guards('public._guarded_nan'::regclass);
 DROP TABLE public._guarded_nan;
 
--- Arrays. pg_duckdb (c04e6a2) reads an array's elements but not its lower bound,
+-- Arrays. pg_duckdb (v1.2.3) reads an array's elements but not its lower bound,
 -- so an array numbered from 0 reads back numbered from 1. When this output keeps
 -- the bound, the shape guard rests on Iceberg alone, whose lists keep neither a
 -- lower bound nor a second dimension.
@@ -135,7 +135,7 @@ DROP TABLE public._guarded_arr;
 
 -- A column declared with more than one dimension is refused: pg_duckdb reads a
 -- column by its declared dimensions, and the cold tier stores one. pg_duckdb
--- (c04e6a2) refuses a one-dimensional value in a column declared with two;
+-- (v1.2.3) refuses a one-dimensional value in a column declared with two;
 -- when this output changes, so does the reason the refusal gives.
 CREATE TABLE public._guarded_2d (ts timestamptz NOT NULL, grid integer[][]);
 INSERT INTO public._guarded_2d VALUES ('2026-01-05', '{1,2}');

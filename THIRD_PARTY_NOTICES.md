@@ -8,8 +8,9 @@ License ([LICENSE.md](LICENSE.md)).
 
 Copyright © Stichting DuckDB Foundation — **DuckDB** (2018-2025), **pg_duckdb**
 (2024-2025), **duckdb-iceberg** (2018-2025), and the **avro** / **azure** /
-**postgres_scanner** extensions. duckdb-iceberg is modified by ColdFront
-(`docker/iceberg-bakery-aware-commit-refresh-v15.patch`).
+**postgres_scanner** extensions. duckdb-iceberg and postgres_scanner are
+modified by ColdFront (the `iceberg-*` and `postgres_scanner-*` patch files in
+`docker/`).
 
 > Permission is hereby granted, free of charge, to any person obtaining a copy
 > of this software and associated documentation files (the "Software"), to deal

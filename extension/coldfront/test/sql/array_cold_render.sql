@@ -49,7 +49,7 @@ SELECT coldfront._render_cold_param(ARRAY['a', NULL]::text[]) AS text_param,
 SELECT coldfront._render_cold_param('[0:1]={1,2}'::int[]);
 
 -- The archiver stages a partition with CREATE TABLE ... USING duckdb AS SELECT,
--- and pg_duckdb (c04e6a2) loses a numeric array's precision there and refuses
+-- and pg_duckdb (v1.2.3) loses a numeric array's precision there and refuses
 -- the column, so the archiver exports a numeric array as text[]
 -- (view.Column.ExportCast). When the first statement below creates its table,
 -- that cast can go.

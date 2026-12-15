@@ -16,8 +16,8 @@ ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 source "$SCRIPT_DIR/../lib.sh"
 
 MODE="tiered"; COMPOSE_FILE="docker-compose.mesh.yml"; KEEP=0; PG="${PG_MAJOR:-18}"; STANDBY=0
-# Cold-store backend: s3 (default, SeaweedFS) or azure (ADLS Gen2 on the DuckDB
-# 1.5.x image, via --compose docker-compose.mesh-azure.yml). azure reads its
+# Cold-store backend: s3 (default, SeaweedFS) or azure (ADLS Gen2, via
+# --compose docker-compose.mesh-azure.yml). azure reads its
 # identifiers + creds from env (never committed): COLDFRONT_AZURE_ACCOUNT,
 # _FILESYSTEM, _KEY (warehouse credential) and _CONNECTION_STRING (the secret).
 BACKEND="${COLDFRONT_BACKEND:-s3}"

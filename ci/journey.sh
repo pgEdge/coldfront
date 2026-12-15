@@ -540,7 +540,7 @@ EOSQL
         assert_eq "decoupled MERGE ran its UPDATE and INSERT actions, and a second its DELETE, through the hook" "merge_ins,merged|0" "$(extract MERGED "$O")|$(extract MERGEDEL "$O")"
         assert_eq "decoupled MERGE nested in WITH lands through the hook" "1" "$(extract NESTEDMERGE "$O")"
     fi
-    # pg_duckdb (c04e6a2) refuses a PostgreSQL write after a decoupled write in one
+    # pg_duckdb (v1.2.3) refuses a PostgreSQL write after a decoupled write in one
     # transaction block unless duckdb.unsafe_allow_mixed_transactions is on; the
     # docs state the rule and leave the parameter to the user.
     q "$HOST" "CREATE TABLE IF NOT EXISTS mixed_plain (x int);" >/dev/null 2>&1
@@ -2890,7 +2890,7 @@ EOSQL
     # rows) rather than silently returning a partial/void result.
     local cr; cr=$(q_may "$HOST" "UPDATE events SET status='x' WHERE ts < date_trunc('month',now()) - interval '3 months' RETURNING id;")
     assert_err "cold-tier RETURNING rejected" "cold tier" "$cr"
-    # duckdb-iceberg 5edc45f0 refuses RETURNING on an Iceberg write itself, the
+    # duckdb-iceberg f979b5b2 refuses RETURNING on an Iceberg write itself, the
     # constraint behind that refusal; this check fails once the pin accepts it.
     assert_err "duckdb-iceberg refuses RETURNING on an Iceberg write" "RETURNING clause not yet supported" \
         "$(q_may "$HOST" "SELECT coldfront.ensure_attached(); SELECT duckdb.raw_query('UPDATE \"ice\".\"public\".\"events\" SET status = status WHERE false RETURNING id');")"
@@ -4196,7 +4196,7 @@ EOSQL
 }
 
 # ───────────────────────────────────────────────────────────────────────────
-# TC-211: pg_duckdb (c04e6a2) refuses a transaction block that writes both a
+# TC-211: pg_duckdb (v1.2.3) refuses a transaction block that writes both a
 # PostgreSQL table and the cold tier unless duckdb.unsafe_allow_mixed_transactions
 # is on: at the PostgreSQL write when it comes second, at COMMIT when it came
 # first. A cold-only write sets nothing; the dual, split-INSERT and move paths
@@ -8452,7 +8452,7 @@ story_create_iceberg_namespace() {
     q "$HOST" "INSERT INTO nsstep.t VALUES (1),(2);" >/dev/null 2>&1
     assert_eq "TC-279: rows written through the view read back" "2" "$(q "$HOST" "SELECT count(*) FROM nsstep.t;")"
 
-    # TC-280: duckdb-iceberg 5edc45f0 sends a namespace create when the DuckDB
+    # TC-280: duckdb-iceberg f979b5b2 sends a namespace create when the DuckDB
     # transaction commits and a table create as soon as the statement runs, so
     # the catalog refuses a table in a namespace created in the same transaction.
     # That ordering is why the namespace is a call of its own. This check fails
@@ -8498,7 +8498,7 @@ EOSQL
     assert_eq "TC-284: the second try in that session created the table" "v" \
         "$(q "$HOST" "SELECT relkind FROM pg_class WHERE oid = to_regclass('nsretry.t');")"
 
-    # TC-285: the call needs a transaction of its own. pg_duckdb c04e6a2 refuses
+    # TC-285: the call needs a transaction of its own. pg_duckdb v1.2.3 refuses
     # a DuckDB write in a transaction that also writes to PostgreSQL, and the
     # refused transaction leaves neither the schema nor the namespace.
     assert_err "TC-285: a PostgreSQL write and the namespace call in one transaction are refused" \

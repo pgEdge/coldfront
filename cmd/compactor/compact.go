@@ -391,12 +391,11 @@ func rewrittenFiles(groups []table.CompactionTaskGroup) map[string]bool {
 // every one that names (see names) a data file no group rewrites. iceberg-go
 // removes each delete file attached to a file it rewrites and leaves it to the
 // caller to keep one that still applies to a file outside the rewrite.
-// duckdb-iceberg 5edc45f0, the DuckDB 1.5 line the base image builds, writes no
-// referenced_data_file for a v2 delete file, so iceberg-go attaches it to every
-// data file of its partition, and a partition rewritten only in part would lose
-// the deletes of the files left in it. duckdb-iceberg's line for DuckDB 2.0
-// writes referenced_data_file, which ties each delete file to the one data file
-// it names.
+// iceberg-go attaches a v2 delete file with no referenced_data_file, which
+// duckdb-iceberg 5edc45f0 writes, to every data file of its partition, so a
+// partition rewritten only in part would lose the deletes of the files left in
+// it. duckdb-iceberg f979b5b2 writes referenced_data_file, which ties each
+// delete file to the one data file it names.
 func keptDeletes(live map[string]bool, tasks []table.FileScanTask, groups []table.CompactionTaskGroup) map[string]bool {
 	rewritten := rewrittenFiles(groups)
 	kept := map[string]bool{}
