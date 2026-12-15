@@ -3364,9 +3364,10 @@ cf_skip_parens(const char *p)
 
 /*
  * The opening parenthesis of the body of WITH entry qname in the deparsed
- * statement sql, searched up to end outside quotes: pg_get_querydef writes an
- * entry as name[(columns)] AS [[NOT ]MATERIALIZED ](body), after "WITH ",
- * "RECURSIVE " or ", ".
+ * statement sql, searched up to end outside quotes and parentheses, so an entry
+ * of the same name inside another entry's body is passed over: pg_get_querydef
+ * writes an entry as name[(columns)] AS [[NOT ]MATERIALIZED ](body), after
+ * "WITH ", "RECURSIVE " or ", ".
  */
 static const char *
 cf_entry_body(const char *sql, const char *end, const char *qname)
@@ -3385,6 +3386,11 @@ cf_entry_body(const char *sql, const char *end, const char *qname)
                 p++;
             else if (*p == quote)
                 quote = 0;
+            continue;
+        }
+        if (*p == '(')
+        {
+            p = cf_skip_parens(p) - 1;
             continue;
         }
         if (strncmp(p, qname, len) != 0 || /* nosemgrep */
