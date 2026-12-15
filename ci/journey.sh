@@ -407,14 +407,12 @@ story_decoupled_alter() {
     assert_contains "TC-254: real widens to double precision" "ALTER TABLE" \
         "$(q_may "$HOST" "ALTER TABLE public.tcalt ALTER COLUMN r TYPE double precision;")"
     # A date column does not change to timestamp, which Iceberg format version 2
-    # has no promotion for. The documented way: add a timestamp column, fill it
-    # with an UPDATE, drop the date column and rename the new one.
+    # has no promotion for. The documented way, in one transaction: add a
+    # timestamp column, fill it with an UPDATE, drop the date column and rename
+    # the new one.
     assert_err "TC-254: date does not change to timestamp" "can't be altered to type 'TIMESTAMP'" \
         "$(q_may "$HOST" "ALTER TABLE public.tcalt ALTER COLUMN d TYPE timestamp;")"
-    q "$HOST" "ALTER TABLE public.tcalt ADD COLUMN d_new timestamp;" >/dev/null
-    q "$HOST" "UPDATE public.tcalt SET d_new = d;" >/dev/null
-    q "$HOST" "ALTER TABLE public.tcalt DROP COLUMN d;" >/dev/null
-    q "$HOST" "ALTER TABLE public.tcalt RENAME COLUMN d_new TO d;" >/dev/null
+    q "$HOST" "BEGIN; ALTER TABLE public.tcalt ADD COLUMN d_new timestamp; UPDATE public.tcalt SET d_new = d; ALTER TABLE public.tcalt DROP COLUMN d; ALTER TABLE public.tcalt RENAME COLUMN d_new TO d; COMMIT;" >/dev/null
     assert_contains "TC-254: the Iceberg columns are wider, the replaced column last" "qty BIGINT, amount DECIMAL(12,2), doc VARCHAR, r DOUBLE, memo VARCHAR, d TIMESTAMP" "$(q "$HOST" "$desc" | tail -1)"
     q "$HOST" "INSERT INTO public.tcalt (id, qty, amount) VALUES (3, 9000000000, 1234567890.12);" >/dev/null
     assert_eq "TC-254: the view keeps the old values and takes values only the wider types hold" "$(printf '1|2|1.25|1.5|2026-01-02 00:00:00\n3|9000000000|1234567890.12||')" \
@@ -1328,17 +1326,15 @@ EOSQL
         "$(q_may "$HOST" "ALTER TABLE public._tcval ADD COLUMN fee numeric(10,2) DEFAULT 'NaN';")"
     assert_eq "TC-231: and neither tier has the column" "0|0" \
         "$(q "$HOST" "SELECT count(*) FROM pg_attribute WHERE attrelid = 'public._tcval'::regclass AND attname = 'fee';")|$(q "$HOST" "SELECT coldfront.ensure_attached(); SELECT count(*) FROM duckdb.query('DESCRIBE ice.public.tcval') AS t(r) WHERE r['column_name']::text = 'fee';" | tail -1)"
-    # TC-296: the documented way to turn a date column into a timestamp column:
-    # a timestamp column added to the hot table, filled by an UPDATE of the view
-    # across both tiers, the date column dropped and the new one renamed. Both
+    # TC-296: the documented way to turn a date column into a timestamp column,
+    # in one transaction: a timestamp column added to the hot table, filled by
+    # an UPDATE of the view across both tiers, the date column dropped and the
+    # new one renamed. Both
     # tiers then list the column last, so a cold INSERT, whose values follow
     # the column order, puts each value in its own column.
     local dues
     dues=$(q "$HOST" "SELECT string_agg(coalesce(due::text || ' 00:00:00', 'null'), ',' ORDER BY id) FROM public.tcval WHERE $cold;")
-    q "$HOST" "ALTER TABLE public._tcval ADD COLUMN due_new timestamp;" >/dev/null
-    q "$HOST" "UPDATE public.tcval SET due_new = due;" >/dev/null
-    q "$HOST" "ALTER TABLE public._tcval DROP COLUMN due;" >/dev/null
-    q "$HOST" "ALTER TABLE public._tcval RENAME COLUMN due_new TO due;" >/dev/null
+    q "$HOST" "BEGIN; ALTER TABLE public._tcval ADD COLUMN due_new timestamp; UPDATE public.tcval SET due_new = due; ALTER TABLE public._tcval DROP COLUMN due; ALTER TABLE public._tcval RENAME COLUMN due_new TO due; COMMIT;" >/dev/null
     assert_eq "TC-296: the cold rows keep their dates, at midnight" "$dues" \
         "$(q "$HOST" "SELECT string_agg(coalesce(due::text, 'null'), ',' ORDER BY id) FROM public.tcval WHERE $cold;")"
     assert_eq "TC-296: both tiers hold the column as a timestamp" "timestamp without time zone|TIMESTAMP" \
