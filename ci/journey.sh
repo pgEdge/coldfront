@@ -498,7 +498,7 @@ INSERT INTO iceonly_staging VALUES (40, date_trunc('month', now()) + interval '1
 WITH gone AS (DELETE FROM iceonly_staging RETURNING id, ts, status, data)
 INSERT INTO iceonly (id, ts, status, data) SELECT id, ts, status, data FROM gone;
 SELECT 'MOVED:' || (SELECT count(*) FROM iceonly_staging) || '|' || count(*) || '|'
-       || count(*) FILTER (WHERE jsonb_typeof(data) = 'null') || '|' || count(*) FILTER (WHERE data IS NULL)
+       || count(*) FILTER (WHERE data = 'null') || '|' || count(*) FILTER (WHERE data IS NULL)
   FROM iceonly WHERE status = 'moved';
 DROP TABLE iceonly_staging;
 EOSQL
