@@ -37,21 +37,27 @@ EXPLAIN (COSTS OFF, VERBOSE)
   DELETE FROM public.events
   WHERE ts < '2026-01-01 00:00:00+00' AND id < (SELECT n FROM lim);
 
--- A WITH entry that modifies data cannot reach the cold tier: DuckDB runs the
--- statement there and has no data-modifying WITH, so a cold write is refused,
--- and so is a dual-tier one, whose cold half runs there too.
+-- A WITH entry that modifies data runs in PostgreSQL, ahead of the cold write,
+-- and the DuckDB statement reads the rows it returned in its place
+-- (coldfront._cold_entry_sql): a cold write, and the cold half of a dual-tier
+-- one. The statement writes both databases (coldfront._exec_dual_cold).
 CREATE TABLE public.staging (id int);
-WITH gone AS (DELETE FROM public.staging RETURNING id)
-DELETE FROM public.events
-WHERE ts < '2026-01-01 00:00:00+00' AND id IN (SELECT id FROM gone);
-WITH gone AS (DELETE FROM public.staging RETURNING id)
-UPDATE public.events SET status = 'gone' WHERE id IN (SELECT id FROM gone);
+EXPLAIN (COSTS OFF, VERBOSE)
+  WITH gone AS (DELETE FROM public.staging RETURNING id)
+  DELETE FROM public.events
+  WHERE ts < '2026-01-01 00:00:00+00' AND id IN (SELECT id FROM gone);
+EXPLAIN (COSTS OFF, VERBOSE)
+  WITH gone AS (DELETE FROM public.staging RETURNING id)
+  UPDATE public.events SET status = 'gone' WHERE id IN (SELECT id FROM gone);
+-- The rows of the entry, as the DuckDB statement reads them: a value of each
+-- type the cold tier stores, rendered as the sink renders it, and an empty
+-- entry, which the leading row keeps valid.
+SELECT coldfront._cold_entry_sql(
+         ARRAY[coldfront._canonical_jsonb(r)], ARRAY['integer', 'bytea', 'text', 'integer[]'],
+         ARRAY['integer', 'bytea', 'json', 'integer[]'], ARRAY['id', 'b', 'doc', 'ids'])
+  FROM (SELECT 7 AS c1, '\x01ff'::bytea AS c2, 'null'::text AS c3, ARRAY[1, NULL] AS c4) r;
+SELECT coldfront._cold_entry_sql(NULL, ARRAY['integer'], ARRAY['integer'], ARRAY['id']);
 DROP TABLE public.staging;
--- The refusal stands in for DuckDB 1.5.4's parser, which takes only a SELECT
--- as a WITH entry's body. DuckDB 2.0 runs a data-modifying entry, so once the
--- pin moves this statement succeeds and the test fails: the cue to remove
--- reject_cold_modifying_cte (coldfront.c).
-SELECT duckdb.raw_query('WITH gone AS (DELETE FROM nowhere RETURNING id) SELECT id FROM gone');
 
 -- An UPDATE or DELETE nested in a WITH entry. A hot one is a plain swap that
 -- keeps RETURNING and may read an entry before it; a cold one is the anchor
@@ -70,10 +76,12 @@ EXPLAIN (COSTS OFF, VERBOSE)
 EXPLAIN (COSTS OFF, VERBOSE)
   WITH u AS (UPDATE public.events SET status = 'dual' WHERE id = 1)
   SELECT 1;
--- What runs in DuckDB cannot read another WITH entry, or return rows.
-WITH ids AS (SELECT 1 AS id),
-     d AS (DELETE FROM public.events WHERE ts < '2026-01-01 00:00:00+00' AND id IN (SELECT id FROM ids))
-SELECT 1;
+-- A cold one reads the rows of the entries around it, which PostgreSQL runs;
+-- what runs in DuckDB cannot return rows.
+EXPLAIN (COSTS OFF, VERBOSE)
+  WITH ids AS (SELECT 1 AS id),
+       d AS (DELETE FROM public.events WHERE ts < '2026-01-01 00:00:00+00' AND id IN (SELECT id FROM ids))
+  SELECT 1;
 WITH d AS (DELETE FROM public.events WHERE ts < '2026-01-01 00:00:00+00' RETURNING id)
 SELECT id FROM d;
 -- A partition-column UPDATE with a watermark is a cross-tier move, which no

@@ -179,7 +179,16 @@ typedef struct ColdParamSet
     int  maxid;                         /* highest $N seen (0 = no params)        */
     Oid  types[COLDFRONT_MAX_PARAMS];   /* types[id-1] = $id's type OID           */
     bool seen[COLDFRONT_MAX_PARAMS];    /* which paramids actually occur (sparse) */
+    List *entries;                      /* the rows expression of each WITH entry
+                                         * the DuckDB statement reads, by its
+                                         * coldfront_entry_<n> token (cf_entry_token) */
+    List *outer_ctes;                   /* a nested write's statement's WITH entries */
 } ColdParamSet;
+
+/* What stands in a cold write's DuckDB statement for the body of a WITH entry
+ * PostgreSQL runs, followed by the entry's place in ColdParamSet.entries;
+ * cold_sql_arg puts the entry's rows there. */
+#define CF_ENTRY_TOKEN "coldfront_entry_"
 
 static bool
 collect_params_walker(Node *node, void *ctx)
@@ -2691,13 +2700,25 @@ cold_sql_arg(const char *cold_dml, ColdParamSet *ps, bool for_pg)
     int            pos_of_id[COLDFRONT_MAX_PARAMS] = {0};
     int            next_pos = 1;
 
-    if (ps->maxid == 0)
+    if (ps->maxid == 0 && ps->entries == NIL)
         return quote_literal_cstr(cold_dml);
 
     initStringInfo(&tmpl);
     initStringInfo(&args);
     while (*p)
     {
+        /* A WITH entry's body (cf_entry_token): its rows, rendered when the
+         * statement runs, as SQL. */
+        if (!in_quote && !in_dquote && strncmp(p, CF_ENTRY_TOKEN, strlen(CF_ENTRY_TOKEN)) == 0) /* nosemgrep */
+        {
+            char *end;
+            long  n = strtol(p + strlen(CF_ENTRY_TOKEN), &end, 10); /* nosemgrep */
+
+            appendStringInfo(&tmpl, "%%%d$s", next_pos++);
+            appendStringInfo(&args, ", %s", (char *) list_nth(ps->entries, (int) n));
+            p = end;
+            continue;
+        }
         if (*p == '\'' && !in_dquote)
         {
             if (in_quote && *(p + 1) == '\'')
@@ -3238,6 +3259,248 @@ cf_deparse_cold(Query *cold, DeparseResult *dr)
     AtEOXact_GUC(true, nest);
 }
 
+/* ---------- WITH entries a cold write reads --------------------------- */
+
+static const char *cf_cold_cast(const char *type, bool stream);
+static char *cf_text_array(char **items, int n);
+
+/*
+ * The rows of WITH entry ctename (columns names, types, typmods) as the body the
+ * DuckDB statement reads in the entry's place (coldfront._cold_entry_sql).
+ * PostgreSQL runs the entry, in the caller's transaction, and the statement
+ * evaluates this as an argument of the cold call, so the entry has run before
+ * the DuckDB write starts. Each column leaves PostgreSQL as a cold sink's does
+ * (build_cold_projection): an array's shape is checked, a numeric NaN is NULL,
+ * and json and jsonb go as their text. Its DuckDB type is the cast a cold write
+ * spells it with; an unbounded numeric is a DOUBLE, as DuckDB's postgres
+ * extension reads one from a PostgreSQL table.
+ */
+static char *
+cf_entry_rows_expr(const char *ctename, List *names, List *types, List *typmods)
+{
+    StringInfoData proj;
+    int            n      = list_length(names);
+    char         **rtypes = palloc(n * sizeof(char *));
+    char         **casts  = palloc(n * sizeof(char *));
+    char         **cols   = palloc(n * sizeof(char *));
+    ListCell      *ln, *lt, *lm;
+
+    initStringInfo(&proj);
+    forthree(ln, names, lt, types, lm, typmods)
+    {
+        Oid         typ  = lfirst_oid(lt);
+        int32       mod  = lfirst_int(lm);
+        char       *name = strVal(lfirst(ln));
+        char       *type = format_type_with_typemod(typ, mod);
+        const char *cast = cf_cold_cast(type, false);
+        char       *expr = psprintf("cf_e.%s", quote_identifier(name));
+        int         i    = foreach_current_index(ln);
+
+        if (pg_str_endswith(type, "[]"))
+            expr = psprintf("coldfront._cold_list(%s, %s)", expr, quote_literal_cstr(name));
+        if (typ == NUMERICOID)
+            expr = psprintf("nullif(%s, 'NaN')", expr);
+        else if (typ == NUMERICARRAYOID)
+            expr = psprintf("array_replace(%s, 'NaN', NULL)", expr);
+        if (cast[0] != '\0')
+            expr = psprintf("(%s)%s", expr, cast);
+        appendStringInfo(&proj, "%s%s AS c%d", i > 0 ? ", " : "", expr, i + 1);
+        rtypes[i] = cast[0] != '\0' ? "text" : type;
+        casts[i]  = typ == NUMERICOID && mod < 0 ? "DOUBLE" :
+                    typ == NUMERICARRAYOID && mod < 0 ? "DOUBLE[]" :
+                    normalize_casts_for_duckdb(psprintf("::%s", type)) + 2;
+        cols[i]   = name;
+    }
+    return psprintf("(SELECT coldfront._cold_entry_sql(array_agg(coldfront._canonical_jsonb(cf_r)), "
+                    "%s, %s, %s) FROM (SELECT %s FROM %s AS cf_e) AS cf_r)",
+                    cf_text_array(rtypes, n), cf_text_array(casts, n), cf_text_array(cols, n),
+                    proj.data, quote_identifier(ctename));
+}
+
+/* Add an entry's rows expression to ps and return the token that stands for it. */
+static char *
+cf_entry_token(ColdParamSet *ps, const char *ctename, List *names, List *types,
+               List *typmods)
+{
+    ps->entries = lappend(ps->entries, cf_entry_rows_expr(ctename, names, types, typmods));
+    return psprintf("%s%d", CF_ENTRY_TOKEN, list_length(ps->entries) - 1);
+}
+
+/* Past the parenthesised run p opens, whose quotes ('' and "", doubled inside)
+ * may hold parentheses. */
+static const char *
+cf_skip_parens(const char *p)
+{
+    int  depth = 0;
+    char quote = 0;
+
+    for (; *p; p++)
+    {
+        if (quote)
+        {
+            if (*p == quote && p[1] == quote)
+                p++;
+            else if (*p == quote)
+                quote = 0;
+        }
+        else if (*p == '\'' || *p == '"')
+            quote = *p;
+        else if (*p == '(')
+            depth++;
+        else if (*p == ')' && --depth == 0)
+            return p + 1;
+    }
+    elog(ERROR, "coldfront: unbalanced parentheses in deparsed SQL");
+    return p;   /* unreachable */
+}
+
+/*
+ * The opening parenthesis of the body of WITH entry qname in the deparsed
+ * statement sql, searched up to end outside quotes: pg_get_querydef writes an
+ * entry as name[(columns)] AS [[NOT ]MATERIALIZED ](body), after "WITH ",
+ * "RECURSIVE " or ", ".
+ */
+static const char *
+cf_entry_body(const char *sql, const char *end, const char *qname)
+{
+    size_t      len = strlen(qname); /* nosemgrep */
+    const char *p;
+    char        quote = 0;
+
+    for (p = sql; p < end; p++)
+    {
+        const char *q = p + len;
+
+        if (quote)
+        {
+            if (*p == quote && p[1] == quote)
+                p++;
+            else if (*p == quote)
+                quote = 0;
+            continue;
+        }
+        if (strncmp(p, qname, len) != 0 || /* nosemgrep */
+            !((p - sql >= 2 && strncmp(p - 2, ", ", 2) == 0) ||           /* nosemgrep */
+              (p - sql >= 5 && strncmp(p - 5, "WITH ", 5) == 0) ||        /* nosemgrep */
+              (p - sql >= 10 && strncmp(p - 10, "RECURSIVE ", 10) == 0))) /* nosemgrep */
+        {
+            if (*p == '\'' || *p == '"')
+                quote = *p;
+            continue;
+        }
+        if (*q == '(')
+            q = cf_skip_parens(q);
+        while (*q == ' ')
+            q++;
+        if (strncmp(q, "AS ", 3) != 0) /* nosemgrep */
+            continue;
+        q += 3;
+        if (strncmp(q, "NOT MATERIALIZED ", 17) == 0) /* nosemgrep */
+            q += 17;
+        else if (strncmp(q, "MATERIALIZED ", 13) == 0) /* nosemgrep */
+            q += 13;
+        if (*q == '(')
+            return q;
+    }
+    elog(ERROR, "coldfront: cannot locate WITH entry %s in deparsed SQL", qname);
+    return NULL;    /* unreachable */
+}
+
+/*
+ * In the deparsed statement's leading WITH clause (dr), put a token
+ * (cf_entry_token) in place of the body of each entry that modifies data: the
+ * DuckDB statement reads the rows PostgreSQL's run of the entry returned.
+ * Returns true if an entry was replaced.
+ */
+static bool
+cf_entry_tokens(DeparseResult *dr, List *ctes, ColdParamSet *ps)
+{
+    const char    *end = dr->orig_sql + dr->head_len, *from = dr->orig_sql;
+    size_t         rest_off = (size_t) (dr->rest - dr->orig_sql);
+    StringInfoData out;
+    ListCell      *lc;
+    bool           replaced = false;
+
+    initStringInfo(&out);
+    foreach(lc, ctes)
+    {
+        CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+        const char      *open;
+
+        if (!IsA(cte->ctequery, Query) || ((Query *) cte->ctequery)->commandType == CMD_SELECT)
+            continue;
+        open = cf_entry_body(from, end, quote_identifier(cte->ctename));
+        appendBinaryStringInfo(&out, from, (int) (open + 1 - from));
+        appendStringInfoString(&out, cf_entry_token(ps, cte->ctename, cte->ctecolnames,
+                                                    cte->ctecoltypes, cte->ctecoltypmods));
+        from     = cf_skip_parens(open) - 1;
+        replaced = true;
+    }
+    if (!replaced)
+        return false;
+    appendBinaryStringInfo(&out, from, (int) (end - from));
+    rest_off     = rest_off - dr->head_len + (size_t) out.len;
+    dr->head_len = (size_t) out.len;
+    appendStringInfoString(&out, end);
+    dr->orig_sql = out.data;
+    dr->rest     = out.data + rest_off;
+    return true;
+}
+
+/* Collect the names of the WITH entries outside a nested write that it reads. */
+static bool
+outer_cte_names_walker(Node *node, void *ctx)
+{
+    if (node == NULL)
+        return false;
+    if (IsA(node, RangeTblEntry))
+    {
+        RangeTblEntry *rte = (RangeTblEntry *) node;
+
+        if (rte->rtekind == RTE_CTE && rte->ctelevelsup > 0 &&
+            !list_member(*(List **) ctx, makeString(rte->ctename)))
+            *(List **) ctx = lappend(*(List **) ctx, makeString(rte->ctename));
+        return false;
+    }
+    if (IsA(node, Query))
+        return query_tree_walker((Query *) node, outer_cte_names_walker, ctx,
+                                 QTW_EXAMINE_RTES_BEFORE);
+    return expression_tree_walker(node, outer_cte_names_walker, ctx);
+}
+
+/*
+ * The WITH clause that opens a nested write's DuckDB statement: each entry of
+ * the statement around it (ps->outer_ctes) that the write reads, its body the
+ * rows PostgreSQL's run of the entry returned, or "" when it reads none. Sets
+ * *modifies when one of them writes PostgreSQL.
+ */
+static char *
+cf_outer_entries(Query *inner, ColdParamSet *ps, bool *modifies)
+{
+    List          *read = NIL;
+    ListCell      *lc;
+    StringInfoData buf;
+
+    query_tree_walker(inner, outer_cte_names_walker, &read, QTW_EXAMINE_RTES_BEFORE);
+    initStringInfo(&buf);
+    foreach(lc, ps->outer_ctes)
+    {
+        CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+        if (!list_member(read, makeString(cte->ctename)))
+            continue;
+        appendStringInfo(&buf, "%s%s AS (%s)", buf.len == 0 ? "WITH " : ", ",
+                         quote_identifier(cte->ctename),
+                         cf_entry_token(ps, cte->ctename, cte->ctecolnames,
+                                        cte->ctecoltypes, cte->ctecoltypmods));
+        if (IsA(cte->ctequery, Query) && ((Query *) cte->ctequery)->commandType != CMD_SELECT)
+            *modifies = true;
+    }
+    if (buf.len > 0)
+        appendStringInfoChar(&buf, ' ');
+    return buf.data;
+}
+
 /* ---------- per-tier emitters ----------------------------------------- */
 
 static char *
@@ -3256,12 +3519,26 @@ emit_hot(Query *query, TieredViewInfo *info)
 static char *
 emit_cold(Query *query, TieredViewInfo *info, ColdParamSet *ps, bool in_plpgsql)
 {
-    DeparseResult  dr;
-    char          *cold_dml, *call;
+    DeparseResult  dr, pdr;
+    char          *cold_dml, *call, *outer;
+    const char    *head = "";
+    Query         *orig = query;
+    bool           mixed;
 
     cf_refuse_unrendered_jsonb(query);
     query = cf_cold_query(query);
     cf_deparse_cold(query, &dr);
+    /* A WITH entry that writes PostgreSQL runs there, in the statement, and the
+     * DuckDB statement reads its rows; so do the entries around a nested write
+     * that it reads. The statement then writes both databases, which the
+     * mixed-write call allows (coldfront._exec_dual_cold). */
+    mixed = cf_entry_tokens(&dr, query->cteList, ps);
+    if (mixed)
+    {
+        deparse_and_find_prefix(orig, &pdr);
+        head = pnstrdup(pdr.orig_sql, pdr.head_len);
+    }
+    outer    = cf_outer_entries(query, ps, &mixed);
     cold_dml = build_cold_dml(&dr, info, query);
     if (query->commandType == CMD_MERGE)
         cold_dml = rewrite_merge_inserts(cold_dml, query, info, true);
@@ -3284,7 +3561,7 @@ emit_cold(Query *query, TieredViewInfo *info, ColdParamSet *ps, bool in_plpgsql)
     /* A PostgreSQL table the statement reads (an INSERT's or a MERGE's source,
      * an UPDATE's FROM, a DELETE's USING) gets the pglocal. prefix, so DuckDB
      * resolves it through the postgres extension. */
-    cold_dml = prefix_pg_tables_with_pglocal(query, cold_dml);
+    cold_dml = psprintf("%s%s", outer, prefix_pg_tables_with_pglocal(query, cold_dml));
 
     /* ALL cold-tier writes — tiered and iceberg-only alike — go through the
      * bakery wrapper. Every iceberg snapshot commit posts to the same
@@ -3294,18 +3571,14 @@ emit_cold(Query *query, TieredViewInfo *info, ColdParamSet *ps, bool in_plpgsql)
      * them; it self-selects the R-A bakery (multi-node mesh) or a local
      * advisory lock (vanilla single-node), so this is correct in every
      * deployment. (Tiered INSERT uses a separate path, emit_tiered_insert.) */
-    call = cold_exec_call(info->iceberg_table, cold_sql_arg(cold_dml, ps, false), false);
+    call = cold_exec_call(info->iceberg_table, cold_sql_arg(cold_dml, ps, false), mixed);
 
     /* Cause 2: inside plpgsql the statement must be a DML (cold_anchor_update);
-     * at top level keep the byte-identical SELECT shape. */
+     * at top level keep the byte-identical SELECT shape. The statement's own
+     * WITH entries open it when one writes PostgreSQL. */
     if (in_plpgsql)
-        return cold_anchor_update(call, "IS NULL");
-    {
-        StringInfoData buf;
-        initStringInfo(&buf);
-        appendStringInfo(&buf, "SELECT %s", call);
-        return buf.data;
-    }
+        return psprintf("%s%s", head, cold_anchor_update(call, "IS NULL"));
+    return psprintf("%sSELECT %s", head, call);
 }
 
 /*
@@ -3329,15 +3602,20 @@ static char *
 emit_dual(Query *query, TieredViewInfo *info, ColdParamSet *ps)
 {
     DeparseResult  dr, cdr;
-    char          *cold_dml, *call;
+    char          *cold_dml, *call, *outer;
     Query         *cold;
     StringInfoData buf;
+    bool           modifies = false;
 
     cf_refuse_unrendered_jsonb(query);
     deparse_and_find_prefix(query, &dr);
     cold     = cf_cold_query(query);
     cf_deparse_cold(cold, &cdr);
-    cold_dml = build_cold_dml(&cdr, info, cold);
+    /* The cold half reads the rows of the WITH entries that write PostgreSQL,
+     * and of those around a nested write that it reads (emit_cold). */
+    (void) cf_entry_tokens(&cdr, cold->cteList, ps);
+    outer    = cf_outer_entries(cold, ps, &modifies);
+    cold_dml = psprintf("%s%s", outer, build_cold_dml(&cdr, info, cold));
     call     = cold_exec_call(info->iceberg_table, cold_sql_arg(cold_dml, ps, false), true);
 
     initStringInfo(&buf);
@@ -4372,70 +4650,6 @@ reject_cold_returning(Query *query, const char *vname)
 }
 
 /*
- * Refuse a WITH entry that modifies data on a write that runs in DuckDB. DuckDB
- * 1.5.4 (the pinned build) has no data-modifying WITH: its parser takes only a
- * SELECT as an entry's body. DuckDB 2.0 (branch v2.0-cyanoptera) runs INSERT,
- * UPDATE and DELETE entries, so on it the WITH can ship whole, the entry's
- * write running through the pglocal attachment on the terms a source table
- * read has (committed rows, the attachment's role). That also needs
- * duckdb-postgres to return the rows of such a write, which it refuses
- * ("RETURNING clause not yet supported", src/storage/postgres_delete.cpp).
- * pg_regress cte_on_dml sends such a WITH to DuckDB directly and fails once
- * the pin accepts it.
- */
-static void
-reject_cold_modifying_cte(Query *query, const char *vname)
-{
-    if (query->hasModifyingCTE)
-        ereport(ERROR,
-                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                 errmsg("a cold-tier write on \"%s\" cannot use a data-modifying WITH query", vname),
-                 errdetail("The cold tier runs the statement in DuckDB, where a WITH query must be a SELECT."),
-                 errhint("Run the WITH query's write as a separate statement.")));
-}
-
-/* True when the query reads a WITH entry it does not define itself. */
-static bool
-reads_outer_cte_walker(Node *node, void *ctx)
-{
-    if (node == NULL)
-        return false;
-    if (IsA(node, RangeTblEntry))
-    {
-        RangeTblEntry *rte = (RangeTblEntry *) node;
-        ListCell      *lc;
-
-        if (rte->rtekind != RTE_CTE)
-            return false;
-        foreach(lc, (List *) ctx)
-            if (strcmp(((CommonTableExpr *) lfirst(lc))->ctename, rte->ctename) == 0)
-                return false;
-        return true;
-    }
-    if (IsA(node, Query))
-        return query_tree_walker((Query *) node, reads_outer_cte_walker, ctx,
-                                 QTW_EXAMINE_RTES_BEFORE);
-    return expression_tree_walker(node, reads_outer_cte_walker, ctx);
-}
-
-/*
- * Refuse a write that runs in DuckDB and reads a WITH entry it does not define:
- * only a write nested in WITH can (the entries around it), and DuckDB does not
- * see them.
- */
-static void
-reject_cold_outer_cte(Query *query, const char *vname)
-{
-    if (query_tree_walker(query, reads_outer_cte_walker, (void *) query->cteList,
-                          QTW_EXAMINE_RTES_BEFORE))
-        ereport(ERROR,
-                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                 errmsg("a cold-tier write on \"%s\" nested in WITH cannot read another WITH entry", vname),
-                 errdetail("It runs in DuckDB, which does not see the statement's WITH entries."),
-                 errhint("Run it as its own statement.")));
-}
-
-/*
  * Build the rewritten SQL for a tiered-view INSERT (bulk split-by-watermark).
  * Tiered without a watermark yet (no archive run): everything is hot; emit a
  * plain hot INSERT. With a watermark, some rows go cold (cannot RETURN them).
@@ -4459,8 +4673,6 @@ cf_emit_cold_path(Query *query, TieredViewInfo *info, ColdParamSet *ps,
                   bool in_plpgsql, const char *vname)
 {
     reject_cold_returning(query, vname);
-    reject_cold_modifying_cte(query, vname);
-    reject_cold_outer_cte(query, vname);
     ensure_ice_attached_once();
     /* A PostgreSQL table the statement reads is served through pglocal, so
      * that attachment is made first. A statement without one (VALUES,
@@ -4493,8 +4705,6 @@ cf_emit_dual_path(Query *query, TieredViewInfo *info, ColdParamSet *ps,
     /* A dual-tier rewrite returns only hot rows; refuse RETURNING rather
      * than silently return a partial result set. */
     reject_cold_returning(query, vname);
-    reject_cold_modifying_cte(query, vname);
-    reject_cold_outer_cte(query, vname);
 
     /* Permissive: emit a dual-tier CTE. coldfront_planner and
      * coldfront._exec_dual_cold clear pg_duckdb's mixed-write guard for it. */
@@ -5992,6 +6202,8 @@ coldfront_post_parse_analyze(ParseState *pstate, Query *query,
      * entry. See the architecture block at the top of this file and the
      * coldfront._dummy_dml_target comment in coldfront--1.0.sql. */
     collect_cold_params(query, &ps);
+    if (cte != NULL)
+        ps.outer_ctes = query->cteList;
     in_plpgsql = cte != NULL || pstate->p_post_columnref_hook != NULL;
 
     new_sql = cf_dispatch_emit(inner, rte, &info, &ps, in_plpgsql, vname);
@@ -7897,28 +8109,20 @@ calls_dual_cold_walker(Node *node, void *ctx)
             get_func_namespace(fn) == get_namespace_oid("coldfront", true))
             return true;
     }
+    if (IsA(node, Query))
+        return query_tree_walker((Query *) node, calls_dual_cold_walker, ctx, 0);
     return expression_tree_walker(node, calls_dual_cold_walker, ctx);
 }
 
-/* Whether the statement holds a dual-tier write as emit_dual builds it: a
- * coldfront_cold WITH entry that calls coldfront._exec_dual_cold. The entry is
- * in the top-level WITH list whatever the statement's verb, the dual-tier
- * UPDATE or DELETE itself or, once cf_splice_nested_dml lifts it out of a
- * nested WITH entry, the INSERT, MERGE, UPDATE, DELETE or SELECT around it. */
+/* Whether the statement writes both databases through coldfront._exec_dual_cold:
+ * a dual-tier write's coldfront_cold WITH entry (emit_dual), or a cold write
+ * that reads the rows of a WITH entry writing PostgreSQL (emit_cold). Either
+ * statement has a data-modifying WITH entry, so no other statement is walked. */
 static bool
 is_dual_tier_write(Query *parse)
 {
-    ListCell *lc;
-
-    foreach(lc, parse->cteList)
-    {
-        CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
-
-        if (strcmp(cte->ctename, "coldfront_cold") == 0 &&
-            query_tree_walker(castNode(Query, cte->ctequery), calls_dual_cold_walker, NULL, 0))
-            return true;
-    }
-    return false;
+    return parse->hasModifyingCTE &&
+           query_tree_walker(parse, calls_dual_cold_walker, NULL, 0);
 }
 
 /*

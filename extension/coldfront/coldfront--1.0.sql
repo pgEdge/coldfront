@@ -559,6 +559,8 @@ BEGIN
                         -- the tiered INSERT's cold sink, its statement and its row renderer
                         '_cold_sink', '_cold_sink_step', '_cold_sink_final',
                         '_cold_sink_sql', '_cold_row_literal',
+                        -- the rows of a WITH entry a cold write reads
+                        '_cold_entry_sql',
                         -- the canonical text of a value another session or DuckDB reads
                         '_canonical_text', '_canonical_jsonb',
                         -- an array column's shape check in that INSERT, and an
@@ -1053,6 +1055,30 @@ LANGUAGE sql IMMUTABLE AS $$
                       'FROM (%5$s) AS r0) AS r '
                'GROUP BY r.coldfront_batch) AS b',
         p_schema, p_view, p_cols, p_types, p_rows_sql);
+$$;
+
+-- coldfront._cold_entry_sql: the body a cold write's DuckDB statement gives a
+-- WITH entry that PostgreSQL ran, in place of the entry's own. p_rows are the
+-- rows the entry returned, each the _canonical_jsonb of the row with its columns
+-- projected as the sink projects a cold row's and keyed c1, c2, ...; each value
+-- is rendered as the sink renders one of its p_types, cast to its DuckDB type
+-- (p_casts) and named p_names. The leading row, which the filter drops, keeps
+-- the VALUES list valid when the entry returned no rows.
+CREATE FUNCTION coldfront._cold_entry_sql(
+    p_rows jsonb[], p_types text[], p_casts text[], p_names text[]
+) RETURNS text
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT format('SELECT %s FROM (VALUES (%s, false)%s) AS cf_v(%s, cf_row) WHERE cf_row',
+                  string_agg(format('CAST(cf_c%s AS %s) AS "%s"', i, p_casts[i],
+                                    replace(p_names[i], '"', '""')), ', ' ORDER BY i),
+                  string_agg('NULL', ', '),
+                  (SELECT coalesce(string_agg(
+                              ', (' || (SELECT string_agg(coalesce(coldfront._render_cold_value(r ->> ('c' || j), p_types[j]), 'NULL'),
+                                                          ', ' ORDER BY j)
+                                          FROM generate_subscripts(p_types, 1) AS j) || ', true)', ''), '')
+                     FROM unnest(p_rows) AS r),
+                  string_agg('cf_c' || i, ', ' ORDER BY i))
+      FROM generate_subscripts(p_types, 1) AS i;
 $$;
 
 -- The step function takes one rendered batch. The first call resolves the

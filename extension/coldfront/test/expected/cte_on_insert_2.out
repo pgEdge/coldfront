@@ -188,10 +188,10 @@ DELETE FROM coldfront.tiered_views;
 DELETE FROM coldfront.archive_watermark;
 DROP VIEW public.events, public.plain;
 DROP TABLE public._events, public._plain, public.staging;
--- A decoupled view's INSERT runs its source in DuckDB, which does not see the
--- statement's WITH entries. A nested INSERT is rewritten in place (EXPLAIN
--- only: no warehouse) as long as it reads none of them, and a leading WITH that
--- modifies data is refused, because DuckDB cannot run the write it holds.
+-- A decoupled view's INSERT runs its source in DuckDB (EXPLAIN only: no
+-- warehouse). A nested INSERT is rewritten in place, and the DuckDB statement
+-- reads the rows of an entry around it, and of a leading entry that modifies
+-- data, which PostgreSQL runs.
 CREATE TABLE public._ice_base (id int, ts timestamptz, status text);
 CREATE VIEW public.iceplain AS SELECT * FROM public._ice_base;
 INSERT INTO coldfront.tiered_views(schema_name, relname, iceberg_table, is_iceberg_only)
@@ -210,18 +210,45 @@ EXPLAIN (COSTS OFF, VERBOSE)
                  Filter: (_exec_iceberg_with_claim('ice.default.iceplain'::text, 'INSERT INTO ice.default.iceplain (id, ts, status)   VALUES (1, ''2026-05-01 00:00:00+00''::timestamptz, ''nested''::text)'::text) IS NULL)
 (7 rows)
 
-WITH a AS (SELECT 2 AS id, '2026-05-01 00:00:00+00'::timestamptz AS ts, 'from_cte' AS status),
-     i AS (INSERT INTO public.iceplain SELECT id, ts, status FROM a)
-SELECT 1;
-ERROR:  a cold-tier write on "iceplain" nested in WITH cannot read another WITH entry
-DETAIL:  It runs in DuckDB, which does not see the statement's WITH entries.
-HINT:  Run it as its own statement.
+EXPLAIN (COSTS OFF, VERBOSE)
+  WITH a AS (SELECT 2 AS id, '2026-05-01 00:00:00+00'::timestamptz AS ts, 'from_cte' AS status),
+       i AS (INSERT INTO public.iceplain SELECT id, ts, status FROM a)
+  SELECT 1;
+                                                                                                                               QUERY PLAN                                                                                                                               
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Result
+   Output: 1
+   CTE i
+     ->  Update on coldfront._dummy_dml_target
+           InitPlan 1
+             ->  Aggregate
+                   Output: _cold_entry_sql(array_agg(_canonical_jsonb('(2,"Fri May 01 00:00:00 2026 UTC",from_cte)'::record)), '{integer,"timestamp with time zone",text}'::text[], '{integer,timestamptz,text}'::text[], '{id,ts,status}'::text[])
+                   ->  Result
+           ->  Seq Scan on coldfront._dummy_dml_target
+                 Output: _dummy_dml_target.anchor, _dummy_dml_target.ctid
+                 Filter: (_exec_iceberg_with_claim('ice.default.iceplain'::text, format('WITH a AS (%1$s) INSERT INTO ice.default.iceplain (id, ts, status)  SELECT a.id,             a.ts,             a.status            FROM a'::text, (InitPlan 1).col1)) IS NULL)
+(11 rows)
+
 CREATE TABLE public.staging (id int, ts timestamptz, status text);
-WITH moved AS (DELETE FROM public.staging RETURNING id, ts, status)
-INSERT INTO public.iceplain SELECT id, ts, status FROM moved;
-ERROR:  a cold-tier write on "iceplain" cannot use a data-modifying WITH query
-DETAIL:  The cold tier runs the statement in DuckDB, where a WITH query must be a SELECT.
-HINT:  Run the WITH query's write as a separate statement.
+EXPLAIN (COSTS OFF, VERBOSE)
+  WITH moved AS (DELETE FROM public.staging RETURNING id, ts, status)
+  INSERT INTO public.iceplain SELECT id, ts, status FROM moved;
+                                                                                                                         QUERY PLAN                                                                                                                         
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Result
+   Output: _exec_dual_cold('ice.default.iceplain'::text, format('WITH moved AS (%1$s)  INSERT INTO ice.default.iceplain (id, ts, status)  SELECT moved.id,             moved.ts,             moved.status            FROM moved'::text, (InitPlan 2).col1))
+   CTE moved
+     ->  Delete on public.staging
+           Output: staging.id, staging.ts, staging.status
+           ->  Seq Scan on public.staging
+                 Output: staging.ctid
+   InitPlan 2
+     ->  Aggregate
+           Output: _cold_entry_sql(array_agg(_canonical_jsonb(ROW(cf_e.id, cf_e.ts, cf_e.status))), '{integer,"timestamp with time zone",text}'::text[], '{integer,timestamptz,text}'::text[], '{id,ts,status}'::text[])
+           ->  CTE Scan on moved cf_e
+                 Output: cf_e.id, cf_e.ts, cf_e.status
+(12 rows)
+
 -- Cleanup.
 DELETE FROM coldfront.tiered_views;
 DROP VIEW public.iceplain;

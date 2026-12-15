@@ -487,9 +487,23 @@ EOSQL
     assert_eq "decoupled INSERT + read (2 rows)"        "2"    "$(extract CNT "$O")"
     assert_eq "decoupled COPY FROM lands through the hook (2 rows)" "2" "$(extract COPIED "$O")"
     assert_eq "decoupled INSERT nested in WITH lands through the hook" "1" "$(extract NESTED "$O")"
-    # The source runs in DuckDB, which cannot run the write a WITH entry holds.
-    assert_err "decoupled INSERT refuses a leading WITH that modifies data" "data-modifying WITH" \
-        "$(q_may "$HOST" "CREATE TABLE iceonly_staging (id int, ts timestamptz, status text, data jsonb); WITH gone AS (DELETE FROM iceonly_staging RETURNING id, ts, status, data) INSERT INTO iceonly (id, ts, status, data) SELECT id, ts, status, data FROM gone; DROP TABLE iceonly_staging;")"
+    # A leading WITH that modifies data runs in PostgreSQL, and the source in
+    # DuckDB reads the rows it returned: they move from a staging table into the
+    # decoupled one, a JSON null apart from a NULL.
+    local M
+    M=$(qf "$HOST" <<'EOSQL'
+CREATE TABLE iceonly_staging (id int, ts timestamptz, status text, data jsonb);
+INSERT INTO iceonly_staging VALUES (40, date_trunc('month', now()) + interval '11 hours', 'moved', 'null'),
+                                   (41, date_trunc('month', now()) + interval '11 hours 1 second', 'moved', NULL);
+WITH gone AS (DELETE FROM iceonly_staging RETURNING id, ts, status, data)
+INSERT INTO iceonly (id, ts, status, data) SELECT id, ts, status, data FROM gone;
+SELECT 'MOVED:' || (SELECT count(*) FROM iceonly_staging) || '|' || count(*) || '|'
+       || count(*) FILTER (WHERE jsonb_typeof(data) = 'null') || '|' || count(*) FILTER (WHERE data IS NULL)
+  FROM iceonly WHERE status = 'moved';
+DROP TABLE iceonly_staging;
+EOSQL
+)
+    assert_eq "decoupled INSERT reads the rows of a leading WITH that modifies data" "0|2|1|1" "$(extract MOVED "$M")"
     assert_eq "decoupled jsonb column reads as jsonb"   "jsonb" "$(extract JSONTYPE "$O")"
     assert_eq "decoupled jsonb round-trip (data->>a)"   "1"    "$(extract JSON "$O")"
     assert_eq "decoupled jsonb = a constant in another spelling" "1" "$(extract JB_EQ "$O")"
@@ -3813,7 +3827,7 @@ EOSQL
 # TC-207: an UPDATE or DELETE nested in WITH takes the path of a top-level one.
 # A hot one is a plain swap that keeps RETURNING; a cold one is the anchor
 # UPDATE that runs the DuckDB write; a dual one lifts its cold half into the
-# outer WITH list. What runs in DuckDB cannot read another WITH entry.
+# outer WITH list. What runs in DuckDB reads the rows of the entries around it.
 # ───────────────────────────────────────────────────────────────────────────
 story_nested_update_delete() {
     step "TC-207: an UPDATE or DELETE nested in WITH goes through the rewrite"
@@ -3850,8 +3864,19 @@ EOSQL
         "$(q_may "$HOST" "WITH ids AS (SELECT id FROM events WHERE status = 'tc207_cte'), d AS (DELETE FROM events WHERE ts >= '$cut' AND id IN (SELECT id FROM ids)) SELECT 1;")"
     assert_err "TC-207: RETURNING on a cold nested DELETE is refused" "cold tier" \
         "$(q_may "$HOST" "WITH d AS (DELETE FROM events WHERE status = 'tc207_cte' AND ts < '$cut' RETURNING id) SELECT count(*) FROM d;")"
-    assert_err "TC-207: a cold nested DELETE cannot read another WITH entry" "cannot read another WITH entry" \
-        "$(q_may "$HOST" "WITH ids AS (SELECT id FROM events WHERE status = 'tc207_cte'), d AS (DELETE FROM events WHERE ts < '$cut' AND id IN (SELECT id FROM ids)) SELECT 1;")"
+    # A cold one reads the rows of an entry around it, here one that writes
+    # PostgreSQL: the staging table empties and the cold row it named goes.
+    O=$(qf "$HOST" <<EOSQL
+INSERT INTO events (ts, status, data) VALUES ('$cut'::timestamptz - interval '1 day', 'tc207_outer', '{}');
+CREATE TABLE tc207_ids AS SELECT id FROM events WHERE status = 'tc207_outer';
+WITH gone AS (DELETE FROM tc207_ids RETURNING id),
+     d AS (DELETE FROM events WHERE ts < '$cut' AND id IN (SELECT id FROM gone))
+SELECT 1;
+SELECT 'OUTER:' || (SELECT count(*) FROM tc207_ids) || '|' || count(*) FROM events WHERE status = 'tc207_outer';
+DROP TABLE tc207_ids;
+EOSQL
+)
+    assert_eq "TC-207: a cold nested DELETE read the rows of an entry that writes PostgreSQL" "0|0" "$(extract OUTER "$O")"
     assert_err "TC-207: a nested cross-tier move is refused" "not supported" \
         "$(q_may "$HOST" "WITH u AS (UPDATE events SET ts = ts - interval '400 days' WHERE status = 'tc207_cte' AND ts >= '$cut') SELECT 1;")"
     assert_err "TC-207: a second write to the view in the statement is refused" "only once" \
@@ -3871,6 +3896,65 @@ ROLLBACK;
 EOSQL
     assert_eq "TC-207: ROLLBACK undid a nested cold DELETE" "1" "$(q "$HOST" "SELECT count(*) FROM events WHERE status = 'tc207_cte' AND ts < '$cut';" | tail -1)"
     q "$HOST" "DELETE FROM events WHERE status LIKE 'tc207%';" >/dev/null 2>&1
+}
+
+# ───────────────────────────────────────────────────────────────────────────
+# TC-295: a WITH entry that writes PostgreSQL feeds a cold write. PostgreSQL runs
+# the entry in the caller's transaction, so it sees the transaction's own rows,
+# and the DuckDB statement reads the rows the entry returned; the two writes
+# commit or roll back together.
+# ───────────────────────────────────────────────────────────────────────────
+story_modifying_with_cold_write() {
+    step "TC-295: a WITH entry that writes PostgreSQL feeds a cold write"
+    local cut O del upd hdual cdual rb pl
+    cut=$(q "$HOST" "SELECT cutoff_time FROM coldfront.archive_watermark WHERE table_name = 'events';")
+    q "$HOST" "INSERT INTO events (ts, status, data) SELECT '$cut'::timestamptz + i * interval '1 day', s, '{}' FROM (VALUES (1), (-1)) v(i), unnest(ARRAY['tc295_del', 'tc295_upd', 'tc295_dual', 'tc295_rb', 'tc295_pl']) s;" >/dev/null
+    del=$(q "$HOST" "SELECT id FROM events WHERE status = 'tc295_del' AND ts < '$cut';")
+    upd=$(q "$HOST" "SELECT id FROM events WHERE status = 'tc295_upd' AND ts < '$cut';")
+    hdual=$(q "$HOST" "SELECT id FROM events WHERE status = 'tc295_dual' AND ts >= '$cut';")
+    cdual=$(q "$HOST" "SELECT id FROM events WHERE status = 'tc295_dual' AND ts < '$cut';")
+    rb=$(q "$HOST" "SELECT id FROM events WHERE status = 'tc295_rb' AND ts < '$cut';")
+    pl=$(q "$HOST" "SELECT id FROM events WHERE status = 'tc295_pl' AND ts < '$cut';")
+    O=$(qf "$HOST" <<EOSQL
+CREATE TABLE tc295_q (id bigint, done boolean NOT NULL DEFAULT false);
+BEGIN;
+INSERT INTO tc295_q (id) VALUES ($del);
+WITH gone AS (DELETE FROM tc295_q RETURNING id)
+DELETE FROM events WHERE ts < '$cut' AND id IN (SELECT id FROM gone);
+COMMIT;
+SELECT 'DEL:' || (SELECT count(*) FROM tc295_q) || '|' || count(*) FROM events WHERE status = 'tc295_del' AND ts < '$cut';
+INSERT INTO tc295_q (id) VALUES ($upd);
+WITH done AS (UPDATE tc295_q SET done = true WHERE NOT done RETURNING id)
+UPDATE events SET status = 'tc295_upd_done' WHERE ts < '$cut' AND id IN (SELECT id FROM done);
+SELECT 'UPD:' || (SELECT count(*) FROM tc295_q WHERE done) || '|' || count(*) FROM events WHERE status = 'tc295_upd_done';
+DELETE FROM tc295_q;
+INSERT INTO tc295_q (id) VALUES ($hdual), ($cdual);
+WITH gone AS (DELETE FROM tc295_q RETURNING id)
+UPDATE events SET status = 'tc295_dual_done' WHERE id IN (SELECT id FROM gone);
+SELECT 'DUAL:' || (SELECT count(*) FROM tc295_q) || '|' || count(*) FROM events WHERE status = 'tc295_dual_done';
+INSERT INTO tc295_q (id) VALUES ($rb);
+BEGIN;
+WITH gone AS (DELETE FROM tc295_q RETURNING id)
+DELETE FROM events WHERE ts < '$cut' AND id IN (SELECT id FROM gone);
+ROLLBACK;
+SELECT 'RB:' || (SELECT count(*) FROM tc295_q) || '|' || count(*) FROM events WHERE status = 'tc295_rb' AND ts < '$cut';
+DELETE FROM tc295_q;
+INSERT INTO tc295_q (id) VALUES ($pl);
+DO \$\$ BEGIN WITH gone AS (DELETE FROM tc295_q RETURNING id) DELETE FROM events WHERE ts < '$cut' AND id IN (SELECT id FROM gone); END \$\$;
+SELECT 'PL:' || (SELECT count(*) FROM tc295_q) || '|' || count(*) FROM events WHERE status = 'tc295_pl' AND ts < '$cut';
+WITH gone AS (DELETE FROM tc295_q RETURNING id)
+DELETE FROM events WHERE ts < '$cut' AND id IN (SELECT id FROM gone);
+SELECT 'EMPTY:' || count(*) FROM events WHERE status LIKE 'tc295%' AND ts < '$cut';
+DROP TABLE tc295_q;
+EOSQL
+)
+    assert_eq "TC-295: the entry saw the transaction's own row, and the cold DELETE removed the row it named" "0|0" "$(extract DEL "$O")"
+    assert_eq "TC-295: an entry that updates feeds a cold UPDATE" "1|1" "$(extract UPD "$O")"
+    assert_eq "TC-295: and a dual-tier one, on both tiers" "0|2" "$(extract DUAL "$O")"
+    assert_eq "TC-295: ROLLBACK undid the entry and the cold write together" "1|1" "$(extract RB "$O")"
+    assert_eq "TC-295: inside plpgsql" "0|0" "$(extract PL "$O")"
+    assert_eq "TC-295: an entry that returns no rows changes no cold row" "3" "$(extract EMPTY "$O")"
+    q "$HOST" "DELETE FROM events WHERE status LIKE 'tc295%';" >/dev/null 2>&1
 }
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -4041,8 +4125,9 @@ EOSQL
         "$(q_may "$HOST" "WITH m AS (MERGE INTO events t USING (VALUES (0)) s(id) ON t.id = s.id AND t.ts >= '$cut' WHEN NOT MATCHED THEN INSERT (ts, status, data) VALUES ('$cold', 'tc209_bad', '{}')) SELECT 1;")"
     assert_err "TC-209: RETURNING on a cold nested MERGE is refused" "cold tier" \
         "$(q_may "$HOST" "WITH m AS (MERGE INTO events t USING (VALUES ($c3)) s(id) ON t.id = s.id AND t.ts < '$cut' WHEN MATCHED THEN UPDATE SET status = 'x' RETURNING t.id) SELECT count(*) FROM m;")"
-    assert_err "TC-209: a cold nested MERGE cannot read another WITH entry" "cannot read another WITH entry" \
-        "$(q_may "$HOST" "WITH ids AS (SELECT $c3 AS id), m AS (MERGE INTO events t USING ids ON t.id = ids.id AND t.ts < '$cut' WHEN MATCHED THEN UPDATE SET status = 'x') SELECT 1;")"
+    q "$HOST" "WITH ids AS (SELECT $c3 AS id), m AS (MERGE INTO events t USING ids ON t.id = ids.id AND t.ts < '$cut' WHEN MATCHED THEN UPDATE SET status = 'tc209_outer') SELECT 1;" >/dev/null
+    assert_eq "TC-209: a cold nested MERGE read the rows of another WITH entry" "tc209_outer" \
+        "$(q "$HOST" "SELECT status FROM events WHERE id = $c3;" | tail -1)"
     assert_err "TC-209: a nested MERGE with a WITH clause of its own is refused" "WITH clause of its own" \
         "$(q_may "$HOST" "WITH m AS (WITH s AS (SELECT $h1 AS id) MERGE INTO events t USING s ON t.id = s.id AND t.ts >= '$cut' WHEN MATCHED THEN UPDATE SET status = 'x') SELECT 1;")"
     assert_err "TC-209: a second write to the view beside a nested MERGE is refused" "only once" \
@@ -9042,6 +9127,7 @@ if [ "$MODE" = "tiered" ]; then
     story_copy_into_view
     story_nested_insert
     story_nested_update_delete
+    story_modifying_with_cold_write  # TC-295: a WITH entry that writes PostgreSQL feeds a cold write
     story_merge
     story_nested_merge
     story_tiered_ryw

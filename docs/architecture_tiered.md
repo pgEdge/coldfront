@@ -432,10 +432,22 @@ row may go cold, so `RETURNING` on such an entry is refused as on a top-level
 `DELETE` nested in a `WITH` entry takes the path of a top-level one the same
 way: a hot one is a plain swap that keeps `RETURNING`, a cold one is the anchor
 `UPDATE` that runs the DuckDB write, and a dual-tier one has its cold half
-lifted into the statement's `WITH` list. What runs in DuckDB cannot read
-another `WITH` entry, since DuckDB does not see them, and a cross-tier move
-cannot be a `WITH` entry. A statement may write a tiered view once, and a
-nested write may not have a `WITH` clause of its own.
+lifted into the statement's `WITH` list. A cross-tier move cannot be a `WITH`
+entry. A statement may write a tiered view once, and a nested write may not
+have a `WITH` clause of its own.
+
+DuckDB does not see the statement's `WITH` entries, so a cold write reads
+their rows instead. PostgreSQL runs a leading entry that modifies data (`WITH
+gone AS (DELETE FROM staging RETURNING id) DELETE FROM events WHERE ts <
+'<cutoff>' AND id IN (SELECT id FROM gone)`) in the caller's transaction, with
+its snapshot and its locks, so the entry sees the transaction's own rows. The
+DuckDB statement keeps the entry's name, and its body becomes the rows the
+entry returned: `coldfront._cold_entry_sql` renders them as a `VALUES` list,
+each value as the cold sink renders one and cast to the column's type. The
+rows are an argument of the cold call, so the entry has run before the DuckDB
+write starts. A nested cold write reads the entries around it the same way.
+A statement whose entry writes PostgreSQL writes both databases, so the cold
+call is `coldfront._exec_dual_cold`, and `ROLLBACK` undoes both writes.
 
 A `MERGE INTO events` (PostgreSQL 17 and later; 16 allows `MERGE` on tables
 alone and fails in parse analysis, before the hook) runs on the tier its `ON`

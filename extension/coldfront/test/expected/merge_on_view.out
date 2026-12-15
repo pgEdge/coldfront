@@ -154,31 +154,45 @@ BOOLEAN
 [ Rows: 0]
 
 
-                                                                                                                                           QUERY PLAN                                                                                                                                           
-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                                            QUERY PLAN                                                                                                                                             
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Result
    Output: 1
    CTE m
      ->  Update on coldfront._dummy_dml_target
            ->  Seq Scan on coldfront._dummy_dml_target
                  Output: _dummy_dml_target.anchor, _dummy_dml_target.ctid
-                 Filter: (_exec_iceberg_with_claim('ice.default.events'::text, 'MERGE INTO ice.default.events t    USING pglocal.public.src s    ON ((t.id = s.id) AND (t.ts < ''2026-01-01 00:00:00+00''::timestamptz))    WHEN MATCHED     THEN UPDATE SET status = s.status'::text) IS NULL)
+                 Filter: (_exec_iceberg_with_claim('ice.default.events'::text, 'MERGE INTO ice.default.events AS t    USING pglocal.public.src s    ON ((t.id = s.id) AND (t.ts < ''2026-01-01 00:00:00+00''::timestamptz))    WHEN MATCHED     THEN UPDATE SET status = s.status'::text) IS NULL)
 (7 rows)
 
--- What runs in DuckDB cannot return rows or read another WITH entry; a nested
--- MERGE may not have a WITH clause of its own, and the view is written once.
+-- A cold one reads the rows of an entry around it, which PostgreSQL runs.
+EXPLAIN (COSTS OFF, VERBOSE)
+  WITH ids AS (SELECT 1 AS id),
+       m AS (MERGE INTO public.events t USING ids ON t.id = ids.id AND t.ts < '2026-01-01 00:00:00+00'
+             WHEN MATCHED THEN UPDATE SET status = 'x')
+  SELECT 1;
+                                                                                                                                                             QUERY PLAN                                                                                                                                                              
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Result
+   Output: 1
+   CTE m
+     ->  Update on coldfront._dummy_dml_target
+           InitPlan 1
+             ->  Aggregate
+                   Output: _cold_entry_sql(array_agg(_canonical_jsonb('(1)'::record)), '{integer}'::text[], '{integer}'::text[], '{id}'::text[])
+                   ->  Result
+           ->  Seq Scan on coldfront._dummy_dml_target
+                 Output: _dummy_dml_target.anchor, _dummy_dml_target.ctid
+                 Filter: (_exec_iceberg_with_claim('ice.default.events'::text, format('WITH ids AS (%1$s) MERGE INTO ice.default.events AS t    USING ids    ON ((t.id = ids.id) AND (t.ts < ''2026-01-01 00:00:00+00''::timestamptz))    WHEN MATCHED     THEN UPDATE SET status = ''x''::text'::text, (InitPlan 1).col1)) IS NULL)
+(11 rows)
+
+-- What runs in DuckDB cannot return rows; a nested MERGE may not have a WITH
+-- clause of its own, and the view is written once.
 WITH m AS (MERGE INTO public.events t USING public.src s ON t.id = s.id AND t.ts < '2026-01-01 00:00:00+00'
            WHEN MATCHED THEN UPDATE SET status = s.status RETURNING t.id)
 SELECT id FROM m;
 ERROR:  RETURNING is not supported for writes to the cold tier of "events"
 HINT:  The cold tier (Iceberg) cannot return affected rows: duckdb-iceberg does not support RETURNING on writes. Re-run without RETURNING.
-WITH ids AS (SELECT 1 AS id),
-     m AS (MERGE INTO public.events t USING ids ON t.id = ids.id AND t.ts < '2026-01-01 00:00:00+00'
-           WHEN MATCHED THEN UPDATE SET status = 'x')
-SELECT 1;
-ERROR:  a cold-tier write on "events" nested in WITH cannot read another WITH entry
-DETAIL:  It runs in DuckDB, which does not see the statement's WITH entries.
-HINT:  Run it as its own statement.
 WITH m AS (WITH ids AS (SELECT 1 AS id) MERGE INTO public.events t USING ids ON t.id = ids.id AND t.ts >= '2026-05-01 00:00:00+00'
            WHEN MATCHED THEN UPDATE SET status = 'x')
 SELECT 1;
@@ -265,10 +279,10 @@ BOOLEAN
 [ Rows: 0]
 
 
-                                                                                                                                               QUERY PLAN                                                                                                                                               
---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                                                QUERY PLAN                                                                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Result
-   Output: _exec_iceberg_with_claim('ice.default.iceplain'::text, 'MERGE INTO ice.default.iceplain t    USING pglocal.public.src s    ON (t.id = s.id)    WHEN MATCHED     THEN UPDATE SET status = s.status    WHEN NOT MATCHED     THEN INSERT (id, ts, status) VALUES (s.id, s.ts, s.status)'::text)
+   Output: _exec_iceberg_with_claim('ice.default.iceplain'::text, 'MERGE INTO ice.default.iceplain AS t    USING pglocal.public.src s    ON (t.id = s.id)    WHEN MATCHED     THEN UPDATE SET status = s.status    WHEN NOT MATCHED     THEN INSERT (id, ts, status) VALUES (s.id, s.ts, s.status)'::text)
 (2 rows)
 
 -- Cleanup.

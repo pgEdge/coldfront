@@ -90,10 +90,10 @@ DELETE FROM coldfront.archive_watermark;
 DROP VIEW public.events, public.plain;
 DROP TABLE public._events, public._plain, public.staging;
 
--- A decoupled view's INSERT runs its source in DuckDB, which does not see the
--- statement's WITH entries. A nested INSERT is rewritten in place (EXPLAIN
--- only: no warehouse) as long as it reads none of them, and a leading WITH that
--- modifies data is refused, because DuckDB cannot run the write it holds.
+-- A decoupled view's INSERT runs its source in DuckDB (EXPLAIN only: no
+-- warehouse). A nested INSERT is rewritten in place, and the DuckDB statement
+-- reads the rows of an entry around it, and of a leading entry that modifies
+-- data, which PostgreSQL runs.
 CREATE TABLE public._ice_base (id int, ts timestamptz, status text);
 CREATE VIEW public.iceplain AS SELECT * FROM public._ice_base;
 INSERT INTO coldfront.tiered_views(schema_name, relname, iceberg_table, is_iceberg_only)
@@ -101,12 +101,14 @@ VALUES ('public', 'iceplain', 'ice.default.iceplain', true);
 EXPLAIN (COSTS OFF, VERBOSE)
   WITH i AS (INSERT INTO public.iceplain (id, ts, status) VALUES (1, '2026-05-01 00:00:00+00', 'nested'))
   SELECT 1;
-WITH a AS (SELECT 2 AS id, '2026-05-01 00:00:00+00'::timestamptz AS ts, 'from_cte' AS status),
-     i AS (INSERT INTO public.iceplain SELECT id, ts, status FROM a)
-SELECT 1;
+EXPLAIN (COSTS OFF, VERBOSE)
+  WITH a AS (SELECT 2 AS id, '2026-05-01 00:00:00+00'::timestamptz AS ts, 'from_cte' AS status),
+       i AS (INSERT INTO public.iceplain SELECT id, ts, status FROM a)
+  SELECT 1;
 CREATE TABLE public.staging (id int, ts timestamptz, status text);
-WITH moved AS (DELETE FROM public.staging RETURNING id, ts, status)
-INSERT INTO public.iceplain SELECT id, ts, status FROM moved;
+EXPLAIN (COSTS OFF, VERBOSE)
+  WITH moved AS (DELETE FROM public.staging RETURNING id, ts, status)
+  INSERT INTO public.iceplain SELECT id, ts, status FROM moved;
 
 -- Cleanup.
 DELETE FROM coldfront.tiered_views;

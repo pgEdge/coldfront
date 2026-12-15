@@ -83,15 +83,17 @@ EXPLAIN (COSTS OFF, VERBOSE)
   WITH m AS (MERGE INTO public.events t USING public.src s ON t.id = s.id AND t.ts < '2026-01-01 00:00:00+00'
              WHEN MATCHED THEN UPDATE SET status = s.status)
   SELECT 1;
--- What runs in DuckDB cannot return rows or read another WITH entry; a nested
--- MERGE may not have a WITH clause of its own, and the view is written once.
+-- A cold one reads the rows of an entry around it, which PostgreSQL runs.
+EXPLAIN (COSTS OFF, VERBOSE)
+  WITH ids AS (SELECT 1 AS id),
+       m AS (MERGE INTO public.events t USING ids ON t.id = ids.id AND t.ts < '2026-01-01 00:00:00+00'
+             WHEN MATCHED THEN UPDATE SET status = 'x')
+  SELECT 1;
+-- What runs in DuckDB cannot return rows; a nested MERGE may not have a WITH
+-- clause of its own, and the view is written once.
 WITH m AS (MERGE INTO public.events t USING public.src s ON t.id = s.id AND t.ts < '2026-01-01 00:00:00+00'
            WHEN MATCHED THEN UPDATE SET status = s.status RETURNING t.id)
 SELECT id FROM m;
-WITH ids AS (SELECT 1 AS id),
-     m AS (MERGE INTO public.events t USING ids ON t.id = ids.id AND t.ts < '2026-01-01 00:00:00+00'
-           WHEN MATCHED THEN UPDATE SET status = 'x')
-SELECT 1;
 WITH m AS (WITH ids AS (SELECT 1 AS id) MERGE INTO public.events t USING ids ON t.id = ids.id AND t.ts >= '2026-05-01 00:00:00+00'
            WHEN MATCHED THEN UPDATE SET status = 'x')
 SELECT 1;
