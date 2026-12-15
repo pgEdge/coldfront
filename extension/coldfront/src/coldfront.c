@@ -3474,8 +3474,9 @@ cf_cte_refs(Query *q, bool own)
 /*
  * In the deparsed statement's leading WITH clause (dr), put a token
  * (cf_entry_token) in place of the body of each entry that modifies data: the
- * DuckDB statement reads the rows PostgreSQL's run of the entry returned.
- * Returns true if an entry was replaced.
+ * DuckDB statement reads the rows PostgreSQL's run of the entry returned. An
+ * entry that returns nothing, which no query can read, gets a body of no rows,
+ * so PostgreSQL alone runs it. Returns true if an entry was replaced.
  */
 static bool
 cf_entry_tokens(DeparseResult *dr, List *ctes, ColdParamSet *ps)
@@ -3496,8 +3497,10 @@ cf_entry_tokens(DeparseResult *dr, List *ctes, ColdParamSet *ps)
             continue;
         open = cf_entry_body(from, end, quote_identifier(cte->ctename));
         appendBinaryStringInfo(&out, from, (int) (open + 1 - from));
-        appendStringInfoString(&out, cf_entry_token(ps, cte->ctename, cte->ctecolnames,
-                                                    cte->ctecoltypes, cte->ctecoltypmods));
+        appendStringInfoString(&out, ((Query *) cte->ctequery)->returningList == NIL
+                               ? "SELECT 1 WHERE false"
+                               : cf_entry_token(ps, cte->ctename, cte->ctecolnames,
+                                                cte->ctecoltypes, cte->ctecoltypmods));
         from     = cf_skip_parens(open) - 1;
         replaced = true;
     }

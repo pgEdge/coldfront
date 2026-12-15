@@ -4055,11 +4055,13 @@ EOSQL
     assert_eq "TC-295: inside plpgsql" "0|0" "$(extract PL "$O")"
     assert_eq "TC-295: an entry that returns no rows changes no cold row" "3" "$(extract EMPTY "$O")"
     # The entries' shapes: a column named like the placeholder for an entry's
-    # rows, a nested entry named like a top-level one, and an unused outer
-    # entry beside a nested write's own entry of the same name.
+    # rows, a nested entry named like a top-level one, an unused outer entry
+    # beside a nested write's own entry of the same name, and an entry with no
+    # RETURNING.
     q "$HOST" "SELECT coldfront.create_iceberg_table('public','tc295_dec','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"coldfront_entry_0\",\"type\":\"text\"},{\"name\":\"v\",\"type\":\"text\"}]'::jsonb);" >/dev/null
     O=$(qf "$HOST" <<EOSQL
 CREATE TABLE tc295_q (id bigint);
+CREATE TABLE tc295_log (r text);
 INSERT INTO tc295_dec (id) VALUES (1);
 INSERT INTO tc295_q VALUES (1);
 WITH gone AS (DELETE FROM tc295_q RETURNING id)
@@ -4073,12 +4075,15 @@ WITH src AS (SELECT 1/0 AS id),
      w AS (INSERT INTO tc295_dec (id, v) WITH src AS (SELECT 3 AS id) SELECT (SELECT id FROM src), 'scope' FROM src)
 SELECT 1;
 SELECT 'SCOPE:' || string_agg(id::text, ',') FROM tc295_dec WHERE v = 'scope';
-DROP TABLE tc295_q;
+WITH audit AS (INSERT INTO tc295_log VALUES ('audit')) INSERT INTO tc295_dec (id, v) VALUES (4, 'no_returning');
+SELECT 'NORET:' || (SELECT count(*) FROM tc295_log WHERE r = 'audit') || '|' || count(*) FROM tc295_dec WHERE v = 'no_returning';
+DROP TABLE tc295_q, tc295_log;
 EOSQL
 )
     assert_eq "TC-295: a column named like an entry's placeholder is set, not replaced" "set" "$(extract TOKEN "$O")"
     assert_eq "TC-295: a nested entry named like a top-level one keeps its body" "2,1000" "$(extract NESTEDNAME "$O")"
     assert_eq "TC-295: an outer entry the nested write does not read is not run" "3" "$(extract SCOPE "$O")"
+    assert_eq "TC-295: an entry with no RETURNING runs beside the cold write" "1|1" "$(extract NORET "$O")"
     q "$HOST" "SELECT coldfront.drop_iceberg_table('public','tc295_dec', true);" >/dev/null 2>&1
     q "$HOST" "DELETE FROM events WHERE status LIKE 'tc295%';" >/dev/null 2>&1
 }
