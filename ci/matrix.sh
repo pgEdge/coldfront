@@ -338,6 +338,8 @@ case "$SCOPE" in
         # Reproducible cross-check of the snowflake id↔epoch math (idmap.go) vs the
         # live extension — once on pg18 (snowflake is version-agnostic).
         run_cell "probe-snowflake (id↔epoch cross-check)" bash "$SCRIPT_DIR/probe-snowflake.sh" --pg 18
+        # The documented Docker upgrade from the latest release to this checkout.
+        run_cell "upgrade (latest release → this checkout, Docker)" bash "$SCRIPT_DIR/upgrade.sh" --pg 18
         ;;
     esac
     coverage_table
