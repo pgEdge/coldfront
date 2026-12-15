@@ -114,22 +114,22 @@ replicate.
 ColdFront creates its Iceberg tables in format version 2, which has no
 promotion from `date` to `timestamp`, so an `ALTER COLUMN ... TYPE timestamp`
 on a `date` column fails. A replacement column achieves the same change. The
-following statements replace the `date` column `due` of a table `public.orders`
-with a `timestamp` column of the same name:
+following transaction replaces the `date` column `due` of a table
+`public.orders` with a `timestamp` column of the same name:
 
 ```sql
+BEGIN;
 ALTER TABLE public.orders ADD COLUMN due_new timestamp;
 UPDATE public.orders SET due_new = due;
 ALTER TABLE public.orders DROP COLUMN due;
 ALTER TABLE public.orders RENAME COLUMN due_new TO due;
+COMMIT;
 ```
 
-Run each statement in its own transaction, outside a `BEGIN` block, because a
-transaction that changes both the columns and the rows of the table fails at
-`COMMIT`. Stop writes to the table while the statements run, because a row
-written after the `UPDATE` keeps its date only in the column that `DROP COLUMN`
-removes. The `UPDATE` rewrites every row of the table, and the new column comes
-last in the view and in the Iceberg table.
+The Iceberg table changes in one commit, so a reader sees the table either
+before or after the change, and another session's write to the table waits
+for the `COMMIT`. The `UPDATE` rewrites every row of the table, and the new
+column comes last in the view and in the Iceberg table.
 
 ## Adopting a Table That Already Exists in the Catalog
 
