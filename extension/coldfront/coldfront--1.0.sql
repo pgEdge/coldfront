@@ -559,8 +559,6 @@ BEGIN
                         -- the tiered INSERT's cold sink, its statement and its row renderer
                         '_cold_sink', '_cold_sink_step', '_cold_sink_final',
                         '_cold_sink_sql', '_cold_row_literal',
-                        -- the rows of a WITH entry a cold write reads
-                        '_cold_entry_sql',
                         -- the canonical text of a value another session or DuckDB reads
                         '_canonical_text', '_canonical_jsonb',
                         -- an array column's shape check in that INSERT, and an
@@ -1055,30 +1053,6 @@ LANGUAGE sql IMMUTABLE AS $$
                       'FROM (%5$s) AS r0) AS r '
                'GROUP BY r.coldfront_batch) AS b',
         p_schema, p_view, p_cols, p_types, p_rows_sql);
-$$;
-
--- coldfront._cold_entry_sql: the body a cold write's DuckDB statement gives a
--- WITH entry that PostgreSQL ran, in place of the entry's own. p_rows are the
--- rows the entry returned, each the _canonical_jsonb of the row with its columns
--- projected as the sink projects a cold row's and keyed c1, c2, ...; each value
--- is rendered as the sink renders one of its p_types, cast to its DuckDB type
--- (p_casts) and named p_names. The leading row, which the filter drops, keeps
--- the VALUES list valid when the entry returned no rows.
-CREATE FUNCTION coldfront._cold_entry_sql(
-    p_rows jsonb[], p_types text[], p_casts text[], p_names text[]
-) RETURNS text
-LANGUAGE sql IMMUTABLE AS $$
-    SELECT format('SELECT %s FROM (VALUES (%s, false)%s) AS cf_v(%s, cf_row) WHERE cf_row',
-                  string_agg(format('CAST(cf_c%s AS %s) AS "%s"', i, p_casts[i],
-                                    replace(p_names[i], '"', '""')), ', ' ORDER BY i),
-                  string_agg('NULL', ', '),
-                  (SELECT coalesce(string_agg(
-                              ', (' || (SELECT string_agg(coalesce(coldfront._render_cold_value(r ->> ('c' || j), p_types[j]), 'NULL'),
-                                                          ', ' ORDER BY j)
-                                          FROM generate_subscripts(p_types, 1) AS j) || ', true)', ''), '')
-                     FROM unnest(p_rows) AS r),
-                  string_agg('cf_c' || i, ', ' ORDER BY i))
-      FROM generate_subscripts(p_types, 1) AS i;
 $$;
 
 -- The step function takes one rendered batch. The first call resolves the
@@ -2496,7 +2470,7 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 -- The row-group size a clustered layout is built around, in rows: the pruning
--- granule. One definition, because the writers are told this number
+-- granule. One definition, because the writer is told this number
 -- (_vec_layout_props) and vector_status's floor advice measures clusters against
 -- it; disagreeing would mistune exactly the signal the advice exists to give.
 CREATE OR REPLACE FUNCTION coldfront._vec_row_group_limit()
@@ -2509,11 +2483,11 @@ $$;
 -- TABLE WITH clause, or '' for a table with no vector column.
 --
 -- Row groups are the pruning granularity, and the reader skips them on the cluster
--- column's statistics. The row count cuts them for both writers, each reading its
--- own property: iceberg-go write.parquet.row-group-limit, and duckdb-iceberg
--- write.parquet.row-group-size, without which it cuts a group at 128 MB. A
--- DuckDB write orders its rows by cluster, so its own groups prune before
--- compaction establishes the layout across files.
+-- column's statistics. The row count is what cuts them here, and it is read by
+-- iceberg-go alone: DuckDB reads only write.parquet.row-group-size-bytes, and
+-- setting that makes DuckDB refuse every write to the table ("does not work while
+-- preserving insertion order"). So a trickle write lands one row group per file
+-- and compaction is what establishes the layout.
 --
 -- The file target is large because on object storage every file a query touches is
 -- a billed round trip. A partitioned table is created without it: DuckDB refuses
@@ -2530,9 +2504,8 @@ RETURNS text
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
     SELECT CASE WHEN p_sort_key IS NULL OR p_sort_key = '' THEN ''
                 ELSE format(
-                    ' WITH (%L=%L, %L=%L, %s%L=%L)',
+                    ' WITH (%L=%L, %s%L=%L)',
                     'write.parquet.row-group-limit',      coldfront._vec_row_group_limit()::text,
-                    'write.parquet.row-group-size',       coldfront._vec_row_group_limit()::text,
                     CASE WHEN p_partitioned THEN ''
                          ELSE format('%L=%L, ', 'write.target-file-size-bytes', '536870912') END,
                     'coldfront.sort-key',                 p_sort_key)
