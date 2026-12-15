@@ -3473,31 +3473,49 @@ cf_cte_refs(Query *q, bool own)
 
 /*
  * In the deparsed statement's leading WITH clause (dr), put a token
- * (cf_entry_token) in place of the body of each entry that modifies data: the
- * DuckDB statement reads the rows PostgreSQL's run of the entry returned. An
- * entry that returns nothing, which no query can read, gets a body of no rows,
- * so PostgreSQL alone runs it. Returns true if an entry was replaced.
+ * (cf_entry_token) in place of the body of each entry that PostgreSQL
+ * evaluates, so the DuckDB statement reads the rows that evaluation returned:
+ * each entry that modifies data, and each SELECT entry that pg_main (the
+ * statement's PostgreSQL half, NULL when DuckDB runs all of it) or an entry
+ * PostgreSQL evaluates reads. An entry that modifies data and returns nothing,
+ * which no query can read, gets a body of no rows, so PostgreSQL alone runs it.
+ * Returns true if an entry modifies data.
  */
 static bool
-cf_entry_tokens(DeparseResult *dr, List *ctes, ColdParamSet *ps)
+cf_entry_tokens(DeparseResult *dr, List *ctes, ColdParamSet *ps, Query *pg_main)
 {
     const char    *end = dr->orig_sql + dr->head_len, *from = dr->orig_sql;
     size_t         rest_off = (size_t) (dr->rest - dr->orig_sql);
+    List          *pg_read = pg_main != NULL ? cf_cte_refs(pg_main, true) : NIL;
     StringInfoData out;
     ListCell      *lc;
-    bool           replaced = false;
+    bool           replaced = false, modifies = false;
 
+    /* An entry reads only the entries before it, so one pass from the last
+     * entry back gathers every entry PostgreSQL evaluates. */
+    for (int i = list_length(ctes) - 1; i >= 0; i--)
+    {
+        CommonTableExpr *cte = list_nth_node(CommonTableExpr, ctes, i);
+        Query           *cq  = (Query *) cte->ctequery;
+
+        if (IsA(cq, Query) &&
+            (cq->commandType != CMD_SELECT || list_member(pg_read, makeString(cte->ctename))))
+            pg_read = list_concat_unique(pg_read, cf_cte_refs(cq, false));
+    }
     initStringInfo(&out);
     foreach(lc, ctes)
     {
         CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+        Query           *cq  = (Query *) cte->ctequery;
         const char      *open;
 
-        if (!IsA(cte->ctequery, Query) || ((Query *) cte->ctequery)->commandType == CMD_SELECT)
+        if (!IsA(cq, Query) ||
+            (cq->commandType == CMD_SELECT && !list_member(pg_read, makeString(cte->ctename))))
             continue;
+        modifies |= cq->commandType != CMD_SELECT;
         open = cf_entry_body(from, end, quote_identifier(cte->ctename));
         appendBinaryStringInfo(&out, from, (int) (open + 1 - from));
-        appendStringInfoString(&out, ((Query *) cte->ctequery)->returningList == NIL
+        appendStringInfoString(&out, cq->commandType != CMD_SELECT && cq->returningList == NIL
                                ? "SELECT 1 WHERE false"
                                : cf_entry_token(ps, cte->ctename, cte->ctecolnames,
                                                 cte->ctecoltypes, cte->ctecoltypmods));
@@ -3512,8 +3530,9 @@ cf_entry_tokens(DeparseResult *dr, List *ctes, ColdParamSet *ps)
     appendStringInfoString(&out, end);
     dr->orig_sql = out.data;
     dr->rest     = out.data + rest_off;
-    return true;
+    return modifies;
 }
+
 
 /*
  * The WITH clause that opens a nested write's DuckDB statement: each entry of
@@ -3578,7 +3597,7 @@ emit_cold(Query *query, TieredViewInfo *info, ColdParamSet *ps, bool in_plpgsql)
      * DuckDB statement reads its rows; so do the entries around a nested write
      * that it reads. The statement then writes both databases, which the
      * mixed-write call allows (coldfront._exec_dual_cold). */
-    mixed = cf_entry_tokens(&dr, query->cteList, ps);
+    mixed = cf_entry_tokens(&dr, query->cteList, ps, NULL);
     if (mixed)
     {
         deparse_and_find_prefix(orig, &pdr);
@@ -3657,9 +3676,10 @@ emit_dual(Query *query, TieredViewInfo *info, ColdParamSet *ps)
     deparse_and_find_prefix(query, &dr);
     cold     = cf_cold_query(query);
     cf_deparse_cold(cold, &cdr);
-    /* The cold half reads the rows of the WITH entries that write PostgreSQL,
-     * and of those around a nested write that it reads (emit_cold). */
-    (void) cf_entry_tokens(&cdr, cold->cteList, ps);
+    /* The cold half reads the rows of the WITH entries that PostgreSQL
+     * evaluates, the hot half's included, and of those around a nested write
+     * that it reads (emit_cold). */
+    (void) cf_entry_tokens(&cdr, cold->cteList, ps, query);
     outer    = cf_outer_entries(cold, ps, &modifies);
     cold_dml = psprintf("%s%s", outer, build_cold_dml(&cdr, info, cold));
     call     = cold_exec_call(info->iceberg_table, cold_sql_arg(cold_dml, ps, false), true);

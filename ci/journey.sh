@@ -4056,8 +4056,8 @@ EOSQL
     assert_eq "TC-295: an entry that returns no rows changes no cold row" "3" "$(extract EMPTY "$O")"
     # The entries' shapes: a column named like the placeholder for an entry's
     # rows, a nested entry named like a top-level one, an unused outer entry
-    # beside a nested write's own entry of the same name, and an entry with no
-    # RETURNING.
+    # beside a nested write's own entry of the same name, an entry with no
+    # RETURNING, and one SELECT entry that PostgreSQL and DuckDB both read.
     q "$HOST" "SELECT coldfront.create_iceberg_table('public','tc295_dec','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"coldfront_entry_0\",\"type\":\"text\"},{\"name\":\"v\",\"type\":\"text\"}]'::jsonb);" >/dev/null
     O=$(qf "$HOST" <<EOSQL
 CREATE TABLE tc295_q (id bigint);
@@ -4077,6 +4077,13 @@ SELECT 1;
 SELECT 'SCOPE:' || string_agg(id::text, ',') FROM tc295_dec WHERE v = 'scope';
 WITH audit AS (INSERT INTO tc295_log VALUES ('audit')) INSERT INTO tc295_dec (id, v) VALUES (4, 'no_returning');
 SELECT 'NORET:' || (SELECT count(*) FROM tc295_log WHERE r = 'audit') || '|' || count(*) FROM tc295_dec WHERE v = 'no_returning';
+WITH s AS MATERIALIZED (SELECT random()::text AS r), a AS (INSERT INTO tc295_log SELECT r FROM s RETURNING r)
+INSERT INTO tc295_dec (id, v) SELECT 5, r FROM s;
+SELECT 'SHARED:' || (SELECT count(*) FROM tc295_log l JOIN (SELECT v FROM tc295_dec WHERE id = 5) d ON d.v = l.r);
+INSERT INTO events (ts, status, data) SELECT '$cut'::timestamptz + i * interval '1 day', 'tc295_rnd', '{}' FROM (VALUES (1), (-1)) v(i);
+WITH s AS MATERIALIZED (SELECT 'tc295_rnd_' || random()::text AS r)
+UPDATE events SET status = (SELECT r FROM s) WHERE status = 'tc295_rnd';
+SELECT 'DUALSHARED:' || count(DISTINCT status) || '|' || count(*) FROM events WHERE status LIKE 'tc295_rnd_%';
 DROP TABLE tc295_q, tc295_log;
 EOSQL
 )
@@ -4084,6 +4091,8 @@ EOSQL
     assert_eq "TC-295: a nested entry named like a top-level one keeps its body" "2,1000" "$(extract NESTEDNAME "$O")"
     assert_eq "TC-295: an outer entry the nested write does not read is not run" "3" "$(extract SCOPE "$O")"
     assert_eq "TC-295: an entry with no RETURNING runs beside the cold write" "1|1" "$(extract NORET "$O")"
+    assert_eq "TC-295: a SELECT entry both databases read gives them one value" "1" "$(extract SHARED "$O")"
+    assert_eq "TC-295: and so does one a dual-tier UPDATE reads on both tiers" "1|2" "$(extract DUALSHARED "$O")"
     q "$HOST" "SELECT coldfront.drop_iceberg_table('public','tc295_dec', true);" >/dev/null 2>&1
     q "$HOST" "DELETE FROM events WHERE status LIKE 'tc295%';" >/dev/null 2>&1
 }
