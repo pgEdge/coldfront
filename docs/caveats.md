@@ -146,7 +146,7 @@ tables:
   fails with an error, because the cold rows in Iceberg would stay visible
   through the view.
 - A table or column with a cold tier cannot have a name that PostgreSQL leaves
-  unquoted but DuckDB parses as a keyword. With DuckDB 1.5.4 those names are
+  unquoted but DuckDB parses as a keyword. With DuckDB 2.0.1 those names are
   `anti`, `asof`, `at`, `by`, `describe`, `glob`, `lambda`, `pivot`,
   `pivot_longer`, `pivot_wider`, `positional`, `qualify`, `semi`, `show`,
   `summarize`, `unpack` and `unpivot`. pg_duckdb passes a table or column name

@@ -110,7 +110,7 @@ The following table describes each component, its role, and its license:
 | Component | Role | License |
 |-----------|------|---------|
 | PostgreSQL 16+ | Provides heap storage and range partitioning for the tiered hot tier. ColdFront works uniformly on PG 16, 17, and 18, because the cold-tier secret is a DuckDB persistent secret loaded at instance init, with no version-gated mechanism. | PostgreSQL |
-| pg_duckdb | Runs DuckDB in-process for Iceberg reads, writes, and analytics; the build is pg_duckdb at commit c04e6a2 (PR #1025) on DuckDB 1.5.4. The bundled `duckdb-iceberg` includes the bakery-aware commit-refresh patch (async parquet overlap, no 409); see [Cold-Write Strategy](#cold-write-strategy-stock-vs-patched-duckdb-iceberg). ColdFront also applies brotli's fix for CVE-2026-111497 to the DuckDB that pg_duckdb compiles, because no DuckDB release up to and including 2.0.0 has that fix; see [Patching DuckDB](../installation.md#patching-duckdb). | MIT |
+| pg_duckdb | Runs DuckDB in-process for Iceberg reads, writes, and analytics; the build is pg_duckdb 1.2.3 (commit b4ef0b46) on DuckDB 2.0.1. The bundled `duckdb-iceberg` includes the bakery-aware commit-refresh patch (async parquet overlap, no 409); see [Cold-Write Strategy](#cold-write-strategy-stock-vs-patched-duckdb-iceberg). | MIT |
 | coldfront | This PGXS C extension's `post_parse_analyze_hook` rewrites INSERT/UPDATE/DELETE/MERGE on registered views to the correct tier and, on a SELECT DuckDB will run, the spellings DuckDB lacks (`date_bin`, `jsonb_array_length`, the JSON builders, the JSON operators) and `pg_typeof`; `planner_hook` folds bound parameters into such a read, rewrites its `jsonb` comparisons and refuses what DuckDB would answer differently, and casts the `json` that pg_duckdb returns back to `jsonb`; `ProcessUtility_hook` handles DDL; the hook lazily ATTACHes the Iceberg catalog on the first query touching a tiered view. | PostgreSQL |
 | Lakekeeper | Provides the Iceberg REST catalog as a single Rust binary. | Apache 2.0 |
 | S3-compatible store or Azure ADLS Gen2 | Stores the cold data; any S3-compatible store works, including SeaweedFS, MinIO, AWS S3, and GCS, and Azure ADLS Gen2 works through `set_storage_secret_azure`. | Varies |
@@ -616,10 +616,10 @@ installs its hook in `_PG_init`, which runs when the postmaster loads the
 library.
 
 A two-layer image serves every deployment: a prebuilt **base**
-(`docker/Dockerfile.duckdb15-base`) including pg_duckdb (PR #1025) on DuckDB
-1.5.4 + the patched duckdb-iceberg + pgvector + the PG devel headers on a
+(`docker/Dockerfile.duckdb15-base`) including pg_duckdb 1.2.3 on DuckDB
+2.0.1 + the patched duckdb-iceberg + pgvector + the PG devel headers on a
 pgEdge `minimal` base (Spock + Snowflake), and a thin **app** layer
-(`docker/Dockerfile.duckdb15`, `--build-arg PG_MAJOR=16|17|18`) that compiles
+(`docker/Dockerfile.duckdb15`, `--build-arg PG_MAJOR=16|17|18|19`) that compiles
 coldfront on top. The same image
 plays both topology roles - vanilla leaves spock/snowflake out of
 `shared_preload_libraries`; mesh loads them (`MESH=on`, set by the entrypoint).

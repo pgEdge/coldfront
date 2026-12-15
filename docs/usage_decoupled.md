@@ -96,14 +96,13 @@ ALTER TABLE public.events RENAME COLUMN qty TO quantity;
 ALTER TABLE public.events DROP COLUMN quantity;
 ```
 
-A column takes the same type map as at creation, though an array column cannot
-be added, because duckdb-iceberg does not add a nested column to an Iceberg
-table. A type change is limited to the widening Iceberg accepts: `integer` to
-`bigint`, `real` to `double precision`, `date` to `timestamp`, and a wider
-`numeric` precision. An added column takes a name and a type only: a default,
-a constraint, a collation, or a storage or compression option is refused, as
-is a `USING` or `COLLATE` clause on a type change, and a column change shares
-an `ALTER TABLE` only with other column changes. A vector column is neither
+A column takes the same type map as at creation. A type change is limited to
+the widening Iceberg accepts: `integer` to `bigint`, `real` to
+`double precision`, `date` to `timestamp`, and a wider `numeric` precision. An
+added column takes a name and a type only: a default, a constraint, a
+collation, or a storage or compression option is refused, as is a `USING` or
+`COLLATE` clause on a type change, and a column change shares an
+`ALTER TABLE` only with other column changes. A vector column is neither
 added nor changed, no column changes to `jsonb`, a table adopted read-only
 refuses every column change, an adopted table refuses a `jsonb` column, and an
 object built on the view, such as another view, makes a column change fail.
