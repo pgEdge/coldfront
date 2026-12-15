@@ -18,6 +18,13 @@ SET coldfront.local_pg_dsn = '';
 SET coldfront.iceberg_async_parquet = on;
 SET coldfront.iceberg_bakery_patch = on;
 SET lock_timeout = '500ms';
+-- PostgreSQL 19 adds a CONTEXT line to an error raised during a lock wait,
+-- naming the lock by the database OID, which differs from run to run, so the
+-- test leaves CONTEXT out there.
+SELECT current_setting('server_version_num')::int >= 190000 AS pg19 \gset
+\if :pg19
+\set SHOW_CONTEXT never
+\endif
 SELECT set_config('coldfront.loopback_dsn',
                   format('host=%s dbname=%s user=%s',
                          trim(split_part(current_setting('unix_socket_directories'), ',', 1)),
@@ -160,9 +167,10 @@ BOOLEAN
 [ Rows: 0]
 
 
-NOTICE:  result: Success	
-BOOLEAN	
-[ Rows: 0]
+NOTICE:  result: rowcount	
+BIGINT	
+[ Rows: 1]
+-1
 
 
 NOTICE:  result: Count	

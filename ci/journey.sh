@@ -297,7 +297,7 @@ EOF
     # is a data file under its own month directory, and none sits outside one.
     assert_eq "cold spec mirrors the hot partitioning" "month:ts" "$(ice_spec ice.public.events)"
     local n_all n_month
-    n_all=$(ice_files ice.public.events '\.parquet'); n_month=$(ice_files ice.public.events '/data/month_ts_[0-9]+=')
+    n_all=$(ice_files ice.public.events '\.parquet'); n_month=$(ice_files ice.public.events '/data/ts_month=[0-9]{4}-[0-9]{2}/')
     assert_gt "archived months landed as partition files" 2 "$n_month"
     assert_eq "every cold data file sits in a month directory" "$n_all" "$n_month"
 }
@@ -421,12 +421,17 @@ story_decoupled_alter() {
     # TC-256: the rebuilt view keeps its grants and its owner.
     assert_eq "TC-256: the view keeps its grants and owner" "true|true|$owner" \
         "$(q "$HOST" "SELECT has_table_privilege('tcalt_reader', 'public.tcalt', 'SELECT')::text || '|' || has_table_privilege('tcalt_reader', 'public.tcalt', 'INSERT')::text || '|' || pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'public.tcalt'::regclass;")"
+    # TC-257: an array column is added to both sides as a list, and dropped
+    # again.
+    assert_contains "TC-257: ADD COLUMN of an array runs on a decoupled table" "ALTER TABLE" \
+        "$(q_may "$HOST" "ALTER TABLE public.tcalt ADD COLUMN tags integer[];")"
+    assert_contains "TC-257: the Iceberg table has it as a list" "tags INTEGER[]" "$(q "$HOST" "$desc" | tail -1)"
+    assert_contains "TC-257: and the array column is dropped again" "ALTER TABLE" \
+        "$(q_may "$HOST" "ALTER TABLE public.tcalt DROP COLUMN tags;")"
     # TC-257: what is refused, and that a refusal changes neither side.
     before="$(q "$HOST" "$view")|$(q "$HOST" "$desc" | tail -1)"
     assert_err "TC-257: a type with no Iceberg mapping is refused, naming the column" 'column "ip": PG type inet' \
         "$(q_may "$HOST" "ALTER TABLE public.tcalt ADD COLUMN ip inet;")"
-    assert_err "TC-257: an array column is refused by duckdb-iceberg" "ADD COLUMN for Nested Types not supported" \
-        "$(q_may "$HOST" "ALTER TABLE public.tcalt ADD COLUMN tags integer[];")"
     assert_err "TC-257: a narrowing type change is refused" "can't be altered to type 'INTEGER'" \
         "$(q_may "$HOST" "ALTER TABLE public.tcalt ALTER COLUMN qty TYPE integer;")"
     assert_err "TC-257: a default is refused" "takes a name and a type" \
@@ -1905,8 +1910,8 @@ EOSQL
         "$(q_may "$HOST" "SELECT count(*) FROM public.tcarr WHERE tags = '{a}';")"
     assert_err "TC-244: an array parameter in a read is refused" "Could not convert Postgres parameter" \
         "$(q_may "$HOST" "PREPARE tcarr_rd(text[]) AS SELECT count(*) FROM public.tcarr WHERE tags && \$1; EXECUTE tcarr_rd(ARRAY['x']);")"
-    assert_err "TC-244: cardinality is refused" "Cardinality can only operate on MAPs" \
-        "$(q_may "$HOST" "SELECT cardinality(tags) FROM public.tcarr WHERE id = 1;")"
+    assert_eq "TC-244: cardinality counts the elements" "15" \
+        "$(q "$HOST" "SELECT cardinality(tags) FROM public.tcarr WHERE id = 1;")"
     # TC-245: a shape a list cannot hold, or an element its scalar type refuses,
     # is refused on every write path, and nothing is written.
     assert_err "TC-245: a hot array numbered from 0 is refused" "coldfront_guard_nums" \
@@ -1960,14 +1965,18 @@ EOSQL
             fail "TC-246: compaction of a table with list columns (see $TMPD/tcarr-compact.log)"; tail -5 "$TMPD/tcarr-compact.log"
         fi
     fi
-    # TC-247: duckdb-iceberg (5edc45f0) adds no nested column to an Iceberg
-    # table, so ADD COLUMN of an array fails in the mirror, and the hot-side
-    # ALTER rolls back with it. When this refusal goes, the docs' limit does too.
-    assert_err "TC-247: ADD COLUMN of an array is refused by duckdb-iceberg" \
-        "ADD COLUMN for Nested Types not supported" \
-        "$(q_may "$HOST" "ALTER TABLE public._tcarr ADD COLUMN labels text[];")"
-    assert_eq "TC-247: and the hot table is unchanged" "0" \
-        "$(q "$HOST" "SELECT count(*) FROM pg_attribute WHERE attrelid = 'public._tcarr'::regclass AND attname = 'labels';")"
+    # TC-247: ADD COLUMN of an array is mirrored to the Iceberg table as a list
+    # column, and a cold row reads it as NULL until a write sets it. The column
+    # goes again, so the later stories see the table they expect.
+    assert_eq "TC-247: ADD COLUMN of an array is mirrored" "ALTER TABLE" \
+        "$(q_may "$HOST" "ALTER TABLE public._tcarr ADD COLUMN labels text[];" | tail -1)"
+    assert_eq "TC-247: a cold row reads the new array column as NULL" "t" \
+        "$(q "$HOST" "SELECT labels IS NULL FROM public.tcarr WHERE id = 1;")"
+    q "$HOST" "UPDATE public.tcarr SET labels = ARRAY['x', NULL] WHERE id = 1;" >/dev/null
+    assert_eq "TC-247: a cold UPDATE sets it" '{x,NULL}' \
+        "$(q "$HOST" "SELECT labels FROM public.tcarr WHERE id = 1;")"
+    assert_eq "TC-247: and the column is dropped again" "ALTER TABLE" \
+        "$(q_may "$HOST" "ALTER TABLE public._tcarr DROP COLUMN labels;" | tail -1)"
     # TC-248: what registration and the first archive pass refuse.
     q "$HOST" "CREATE TABLE public.tcarr_tz (id bigint, ts timestamptz NOT NULL, stamps timestamptz[], PRIMARY KEY (id, ts)) PARTITION BY RANGE (ts);" >/dev/null
     assert_register_rejected "TC-248: register refuses a timestamptz[] column, naming it" tcarr_tz \
@@ -2191,7 +2200,7 @@ EOF
     # A clustered table is partitioned like every tiered table, and is created
     # without the file-size target DuckDB refuses on a partitioned table: the
     # export above is the write that would have failed with it.
-    assert_gt "clustered table's export sits in a month directory" 0 "$(ice_files ice.public.chunks '/data/month_ts_[0-9]+=')"
+    assert_gt "clustered table's export sits in a month directory" 0 "$(ice_files ice.public.chunks '/data/ts_month=[0-9]{4}-[0-9]{2}/')"
 
     # Verify what landed in Iceberg, read straight from the cold table. Equality
     # against a real[] literal is the whole assertion: a stringified write could
@@ -2988,7 +2997,7 @@ EOSQL
     assert_eq "TC-130: compaction preserved all rows" "$rows_before" "$(q "$HOST" "SELECT count(*) FROM events;")"
     # iceberg-go rewrites each partition's group on its own and writes the result
     # back under that partition's directory.
-    assert_eq "TC-130: rewritten files sit in month directories" "$(ice_files ice.public.events '\.parquet')" "$(ice_files ice.public.events '/data/month_ts_[0-9]+=')"
+    assert_eq "TC-130: rewritten files sit in month directories" "$(ice_files ice.public.events '\.parquet')" "$(ice_files ice.public.events '/data/ts_month=[0-9]{4}-[0-9]{2}/')"
 }
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -3072,13 +3081,13 @@ story_maintenance() {
 # ───────────────────────────────────────────────────────────────────────────
 # Story 6f: a cold write whose transaction began before the written table's
 # current snapshot, after the snapshot that was current at that start has
-# expired. With the metadata log off, duckdb-iceberg (ICEBERG_REF 5edc45f0)
-# rewinds a table a transaction writes to the table's state at the
-# transaction's start. That state is gone, so the write fails as outdated
-# instead of working from an empty table that lacks the rows the table had.
+# expired. With the metadata log off, duckdb-iceberg (ICEBERG_REF f979b5b2)
+# reads a table a transaction first touches at its latest state, so the write
+# works from every row the table has, as a PostgreSQL statement under READ
+# COMMITTED does, and never from an empty table that lacks them.
 # ───────────────────────────────────────────────────────────────────────────
 story_start_snapshot_expired() {
-    step "6f. A write whose start snapshot expired fails as outdated, not over an empty table"
+    step "6f. A write whose start snapshot expired works from the table's latest state, not an empty table"
     require_compactor || return
     local t i a g
     for t in cf_exp cf_exq; do
@@ -3117,8 +3126,8 @@ SQL
     q "$HOST" "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'cf_tc182_gate';" >/dev/null
     wait "$a" "$g" 2>/dev/null
     assert_eq "TC-182 the snapshot current at the writer's start expired as staged" "1" "$(grep -c -E 'expired [1-9][0-9]* snapshot' "$TMPD/cf.182x")"
-    assert_eq "TC-182 a write whose start snapshot expired fails as outdated" "1" "$(grep -c 'already outdated' "$TMPD/cf.182")"
-    assert_eq "TC-182 the transaction never reads the table without its rows" "" "$(sed -n 's/^rows=//p' "$TMPD/cf.182")"
+    assert_eq "TC-182 a write whose start snapshot expired commits" "0" "$(grep -c 'ERROR' "$TMPD/cf.182")"
+    assert_eq "TC-182 the transaction reads every row, the peer's and its own" "3" "$(sed -n 's/^rows=//p' "$TMPD/cf.182")"
     for t in cf_exp cf_exq; do
         q "$HOST" "SELECT coldfront.drop_iceberg_table('public','$t', true);" >/dev/null 2>&1
     done
@@ -3927,8 +3936,14 @@ EOSQL
         "$(q_may "$HOST" "MERGE INTO events t USING (VALUES ($c3)) s(id) ON t.id = s.id WHEN MATCHED THEN UPDATE SET status = 'tc208_mixed';")"
     assert_err "TC-208: a MERGE that sets the partition column is refused" "sets partition column" \
         "$(q_may "$HOST" "MERGE INTO events t USING (VALUES ($h1)) s(id) ON t.id = s.id AND t.ts >= '$cut' WHEN MATCHED THEN UPDATE SET ts = t.ts - interval '400 days';")"
-    assert_err "TC-208: a cold MERGE with an UPDATE and a DELETE action meets duckdb-iceberg's one-action limit" "single UPDATE/DELETE action" \
-        "$(q_may "$HOST" "MERGE INTO events t USING (VALUES ($c3)) s(id) ON t.id = s.id AND t.ts < '$cut' WHEN MATCHED AND t.status = 'x' THEN DELETE WHEN MATCHED THEN UPDATE SET status = 'tc208_two';")"
+    # A cold MERGE with a DELETE and an UPDATE action runs each on its own row.
+    local td tu
+    q "$HOST" "INSERT INTO events (ts, status, data) VALUES ('$cold', 'tc208_two_del', '{}'), ('$cold', 'tc208_two_upd', '{}');" >/dev/null
+    td=$(q "$HOST" "SELECT id FROM events WHERE status = 'tc208_two_del';" | tail -1)
+    tu=$(q "$HOST" "SELECT id FROM events WHERE status = 'tc208_two_upd';" | tail -1)
+    q "$HOST" "MERGE INTO events t USING (VALUES ($td), ($tu)) s(id) ON t.id = s.id AND t.ts < '$cut' WHEN MATCHED AND t.status = 'tc208_two_del' THEN DELETE WHEN MATCHED THEN UPDATE SET status = 'tc208_two';" >/dev/null
+    assert_eq "TC-208: a cold MERGE with a DELETE and an UPDATE action runs both" "$tu|tc208_two" \
+        "$(q "$HOST" "SELECT id, status FROM events WHERE id IN ($td, $tu);")"
     assert_err "TC-208: a MERGE whose source reads the view is refused" "more than once" \
         "$(q_may "$HOST" "MERGE INTO events t USING (SELECT id FROM events WHERE status = 'tc208_c3') s ON t.id = s.id AND t.ts < '$cut' WHEN MATCHED THEN UPDATE SET status = 'tc208_self';")"
     if [ "$pgv" -ge 170000 ]; then
@@ -5392,11 +5407,11 @@ EOF
     assert_eq "eu cold rows (m4-m2) present"      "240" "$(q "$HOST" "SELECT count(*) FROM regional WHERE region='eu' AND ts < date_trunc('month',now()) - interval '1 month';")"
     assert_eq "old eu m4 leaf rows live in cold"  "100" "$(q "$HOST" "SELECT count(*) FROM regional WHERE region='eu' AND ts >= date_trunc('month',now()) - interval '4 months' AND ts < date_trunc('month',now()) - interval '3 months';")"
     # The cold table mirrors the two-level hot partitioning: region, then month(ts).
-    # Beside a transform, the engine files the identity term under its spec field
-    # name, identity_region_<id>, not the bare column.
+    # Each term names its directory as Iceberg's Java writers do: the column for
+    # the identity term, <column>_month for the transform.
     assert_eq "2-level cold spec is (region, month(ts))" "identity:region,month:ts" "$(ice_spec ice.public.regional)"
-    assert_gt "eu files sit under identity_region_N=eu/month_ts_" 0 "$(ice_files ice.public.regional '/data/identity_region_[0-9]+=eu/month_ts_')"
-    assert_gt "us files sit under identity_region_N=us/month_ts_" 0 "$(ice_files ice.public.regional '/data/identity_region_[0-9]+=us/month_ts_')"
+    assert_gt "eu files sit under region=eu/ts_month=" 0 "$(ice_files ice.public.regional '/data/region=eu/ts_month=')"
+    assert_gt "us files sit under region=us/ts_month=" 0 "$(ice_files ice.public.regional '/data/region=us/ts_month=')"
 
     # Idempotency / cross-region wipe guard: a second run must NOT lose cold rows
     # (a region-blind Phase-0 wipe would under-count here).
@@ -8312,7 +8327,9 @@ story_missing_manifest() {
     target=$(printf '%s\n' "$files" | head -1)
     before=$(docker exec "$HOST" sh -c 'cat "$PGDATA"/log/*.log 2>/dev/null' | grep -c 'was terminated by signal')
     curl -sf -X DELETE "http://$SW_IP:8888$target" >/dev/null
-    out=$(q_may "$HOST" "SELECT count(*) FROM public.tcmr;")
+    # A sum opens the manifests; duckdb-iceberg answers count(*) from the
+    # manifest list's row counts alone.
+    out=$(q_may "$HOST" "SELECT sum(id) FROM public.tcmr;")
     assert_err "TC-264: the read fails with the store's HTTP 404" "404" "$out"
     after=$(docker exec "$HOST" sh -c 'cat "$PGDATA"/log/*.log 2>/dev/null' | grep -c 'was terminated by signal')
     assert_eq "TC-264: no backend aborted" "$before" "$after"
@@ -8714,7 +8731,7 @@ story_partitioned_cold_tables() {
     # hands the row expressions to DuckDB, so only functions both engines have.
     q "$HOST" "INSERT INTO public.tcpart VALUES (1, ($m) + interval '1 month' + interval '10 days', 'm1'), (2, ($m) + interval '10 days', 'm2'), (3, ($m) - interval '1 month' + interval '10 days', 'm3');" >/dev/null 2>&1
     assert_eq "TC-187: the spec is month(ts)" "month:ts" "$(ice_spec ice.public.tcpart)"
-    assert_eq "TC-187: one bulk write lands one file per month" "3" "$(ice_files ice.public.tcpart '/data/month_ts_[0-9]+=')"
+    assert_eq "TC-187: one bulk write lands one file per month" "3" "$(ice_files ice.public.tcpart '/data/ts_month=[0-9]{4}-[0-9]{2}/')"
     assert_eq "TC-187: no data file outside a month directory" "3" "$(ice_files ice.public.tcpart '\.parquet')"
     assert_eq "TC-187: a month-bounded read returns that month only" "m2" \
         "$(q "$HOST" "SELECT status FROM public.tcpart WHERE ts >= $m AND ts < ($m) + interval '1 month';")"
@@ -8724,8 +8741,8 @@ story_partitioned_cold_tables() {
     q "$HOST" "SET TimeZone = 'America/New_York'; INSERT INTO public.tcpart VALUES (10, ($m) + interval '2 hours', 'tz');" >/dev/null 2>&1
     assert_eq "TC-186: a boundary write from a non-UTC session reads back in its UTC month" "1" \
         "$(q "$HOST" "SELECT count(*) FROM public.tcpart WHERE status = 'tz' AND ts >= $m;")"
-    local n; n=$(q "$HOST" "SELECT ((extract(year FROM $m) - 1970) * 12 + extract(month FROM $m) - 1)::int;")
-    assert_eq "TC-186: its file sits in the UTC month's directory" "2" "$(ice_files ice.public.tcpart "/data/month_ts_[0-9]+=${n}/")"
+    local n; n=$(q "$HOST" "SELECT to_char(($m) AT TIME ZONE 'UTC', 'YYYY-MM');")
+    assert_eq "TC-186: its file sits in the UTC month's directory" "2" "$(ice_files ice.public.tcpart "/data/ts_month=${n}/")"
 
     # TC-189: a read bounded to the oldest month skips the manifest whose months
     # all lie outside it (the New York write's), which duckdb-iceberg logs. The
@@ -8796,23 +8813,23 @@ story_partitioned_cold_tables() {
     q "$HOST" "DELETE FROM public.tcskip WHERE id = 1;" >/dev/null 2>&1
     assert_eq "TC-229: one large file and five small ones" "6" "$(ice_files ice.public.tcskip '\.parquet')"
     assert_eq "TC-229: 27005 rows written, one deleted" "27004" "$(q "$HOST" "SELECT count(*) FROM public.tcskip;")"
-    # The pinned duckdb-iceberg writes no referenced_data_file for the delete
-    # file, which is why it attaches to every data file of its partition, and
-    # writes the delete file's file_path bounds under field id 2147483646, where
-    # the compactor reads the data file it names (filePathBoundID in
-    # cmd/compactor/compact.go). The first check fails once the pin writes a
-    # referenced_data_file, as duckdb-iceberg's line for DuckDB 2.0 does, and the
-    # second once the pin stops writing those bounds. Both read the manifest from
-    # the object store with the storage secret, which vended credentials do not
-    # provide, so the static-credential cells run them.
+    # The pinned duckdb-iceberg (f979b5b2) writes the delete file's
+    # referenced_data_file, and its file_path bounds, the data file's path, under
+    # field id 2147483546, the one the Iceberg spec gives that column, where the
+    # compactor reads the data file it names (specFilePathID in
+    # cmd/compactor/compact.go). A delete file the DuckDB 1.5 build wrote has
+    # neither, and the compactor still reads its bounds under 2147483646. Both
+    # checks read the manifest from the object store with the storage secret,
+    # which vended credentials do not provide, so the static-credential cells run
+    # them.
     if vended_creds; then
         note "TC-229: vended creds; skipping the manifest read of the referenced_data_file and file_path bounds checks"
     else
         local mf; mf=$(q "$HOST" "SELECT coldfront.ensure_attached(); SELECT r['p'] FROM duckdb.query('SELECT manifest_path AS p FROM iceberg_metadata(''ice.public.tcskip'') WHERE content = ''POSITION_DELETES'' LIMIT 1') AS t(r);" | tail -1)
-        assert_eq "TC-229: duckdb-iceberg writes no referenced_data_file for the delete file" "1/1" \
-            "$(q "$HOST" "SELECT coldfront.ensure_attached(); SELECT r['f'] FROM duckdb.query('SELECT (count(*) FILTER (WHERE json_extract_string(to_json(data_file), ''\$.referenced_data_file'') IS NULL))::varchar || ''/'' || count(*)::varchar AS f FROM read_avro(''$mf'') WHERE data_file.content = 1') AS t(r);" | tail -1)"
-        assert_eq "TC-229: duckdb-iceberg writes the delete file's file_path bounds, a data file's path, under field id 2147483646" "1/1" \
-            "$(q "$HOST" "SELECT coldfront.ensure_attached(); SELECT r['f'] FROM duckdb.query('SELECT (count(*) FILTER (WHERE json_extract_string(to_json(data_file), ''\$.lower_bounds.\"2147483646\"'') = json_extract_string(to_json(data_file), ''\$.upper_bounds.\"2147483646\"'') AND json_extract_string(to_json(data_file), ''\$.lower_bounds.\"2147483646\"'') IN (SELECT file_path FROM iceberg_metadata(''ice.public.tcskip''))))::varchar || ''/'' || count(*)::varchar AS f FROM read_avro(''$mf'') WHERE data_file.content = 1') AS t(r);" | tail -1)"
+        assert_eq "TC-229: duckdb-iceberg writes the delete file's referenced_data_file, a data file's path" "1/1" \
+            "$(q "$HOST" "SELECT coldfront.ensure_attached(); SELECT r['f'] FROM duckdb.query('SELECT (count(*) FILTER (WHERE json_extract_string(to_json(data_file), ''\$.referenced_data_file'') IN (SELECT file_path FROM iceberg_metadata(''ice.public.tcskip''))))::varchar || ''/'' || count(*)::varchar AS f FROM read_avro(''$mf'') WHERE data_file.content = 1') AS t(r);" | tail -1)"
+        assert_eq "TC-229: duckdb-iceberg writes the delete file's file_path bounds, a data file's path, under field id 2147483546" "1/1" \
+            "$(q "$HOST" "SELECT coldfront.ensure_attached(); SELECT r['f'] FROM duckdb.query('SELECT (count(*) FILTER (WHERE json_extract_string(to_json(data_file), ''\$.lower_bounds.\"2147483546\"'') = json_extract_string(to_json(data_file), ''\$.upper_bounds.\"2147483546\"'') AND json_extract_string(to_json(data_file), ''\$.lower_bounds.\"2147483546\"'') IN (SELECT file_path FROM iceberg_metadata(''ice.public.tcskip''))))::varchar || ''/'' || count(*)::varchar AS f FROM read_avro(''$mf'') WHERE data_file.content = 1') AS t(r);" | tail -1)"
     fi
     assert_contains "TC-229: the compactor rewrites the five small files and leaves the large one" \
         "compacted: 5 files -> 1" "$(compactor --table tcskip --target-size-mb 1 2>&1)"
@@ -9004,7 +9021,7 @@ if [ "$MODE" = "tiered" ]; then
     story_maintenance       # iceberg-go ExpireSnapshots + DeleteOrphanFiles — reclaim the
                             # snapshot/small-file bloat compaction leaves (Lakekeeper can't)
     story_expiry_vs_reader  # TC-225: an expiry shorter than an open transaction fails its next scan
-    [ "$MESH" = 1 ] || story_start_snapshot_expired  # a write whose start snapshot expired fails as outdated
+    [ "$MESH" = 1 ] || story_start_snapshot_expired  # a write whose start snapshot expired works from the latest state
     story_compactor_claim_matches_writes  # the compactor waits for a cold write's claim on created and adopted tables
     story_writes_plpgsql
     story_app_privilege          # non-superuser onboarding + cold I/O (mesh: cross-node + SD bakery)

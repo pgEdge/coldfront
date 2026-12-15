@@ -107,10 +107,11 @@ preflight() {
     pass "docs build --strict"
 
     step "preflight 11: base recipe hash (ci/base-ref.sh)"
-    local tag tmp
+    local tag tmp patch
     tag="$(ci/base-ref.sh)"
+    patch="$(sed -n 's/^COPY \(docker\/[^[:space:]]*\.patch\).*/\1/p' docker/Dockerfile.duckdb15-base | head -1)"
     tmp="$(mktemp -d)"; mkdir -p "$tmp/ci"; cp ci/base-ref.sh "$tmp/ci/"; cp -r docker "$tmp/"
-    echo >> "$tmp/docker/iceberg-data-file-format-v15.patch"
+    [ -n "$patch" ] && echo >> "$tmp/$patch"
     if [[ "$tag" =~ ^r[0-9a-f]{8}$ ]] && [ "$("$tmp/ci/base-ref.sh")" != "$tag" ]; then
         pass "base recipe hash $tag, and a patch edit changes it"
     else

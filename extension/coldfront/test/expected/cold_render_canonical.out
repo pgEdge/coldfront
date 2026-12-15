@@ -92,9 +92,10 @@ BOOLEAN
 [ Rows: 0]
 
 
-NOTICE:  result: Success	
-BOOLEAN	
-[ Rows: 0]
+NOTICE:  result: rowcount	
+BIGINT	
+[ Rows: 1]
+-1
 
 
 NOTICE:  result: Count	
@@ -220,4 +221,4 @@ SELECT duckdb.raw_query('SELECT ''PT2H''::INTERVAL');
 ERROR:  (PGDuckDB/pgduckdb_raw_query_cpp) Conversion Error: Could not convert string 'PT2H' to INTERVAL
 
 LINE 1: SELECT 'PT2H'::INTERVAL
-                     ^
+                     ^^^^^^^^^^
