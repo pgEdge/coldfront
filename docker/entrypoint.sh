@@ -136,36 +136,6 @@ host    all             all             0.0.0.0/0               trust
 host    replication     all             0.0.0.0/0               trust
 EOF
 
-    # Place the patched duckdb-iceberg + avro, and httpfs, into DuckDB's
-    # per-data-dir extension cache so pg_duckdb loads them (autoinstall is off,
-    # allow_unsigned is on). The version/platform subpath is pinned in lockstep
-    # with the iceberg-builder's OVERRIDE_GIT_DESCRIBE.
-    if [ -f /opt/coldfront/iceberg/iceberg.duckdb_extension ]; then
-        # COLDFRONT_DUCKDB_PLATFORM is baked into the image (linux_<arch>). The
-        # fallback derives it from the running arch so it never silently points at
-        # the wrong-arch dir: x86_64→linux_amd64, aarch64→linux_arm64.
-        case "$(uname -m)" in
-            x86_64)  _cf_default_platform=linux_amd64 ;;
-            aarch64) _cf_default_platform=linux_arm64 ;;
-            *)       _cf_default_platform="linux_$(uname -m)" ;;
-        esac
-        EXTDIR="$PGDATA/pg_duckdb/extensions/${COLDFRONT_DUCKDB_VERSION:-v2.0.1}/${COLDFRONT_DUCKDB_PLATFORM:-$_cf_default_platform}"
-        mkdir -p "$EXTDIR"
-        cp /opt/coldfront/iceberg/iceberg.duckdb_extension "$EXTDIR/iceberg.duckdb_extension"
-        cp /opt/coldfront/iceberg/avro.duckdb_extension    "$EXTDIR/avro.duckdb_extension"
-        # httpfs: pg_duckdb 1.2.3 loads it as an extension, not from libduckdb.
-        cp /opt/coldfront/iceberg/httpfs.duckdb_extension  "$EXTDIR/httpfs.duckdb_extension"
-        # azure ext (Azure ADLS cold tier) ships in the image. The [ -f ]
-        # guard is defensive (kept harmless even though it is always present now).
-        [ -f /opt/coldfront/iceberg/azure.duckdb_extension ] && \
-            cp /opt/coldfront/iceberg/azure.duckdb_extension "$EXTDIR/azure.duckdb_extension"
-        # postgres_scanner ('postgres' ext) — shipped in the image so
-        # install_extension('postgres') (pglocal write path) resolves it locally
-        # instead of downloading from extensions.duckdb.org.
-        [ -f /opt/coldfront/iceberg/postgres_scanner.duckdb_extension ] && \
-            cp /opt/coldfront/iceberg/postgres_scanner.duckdb_extension "$EXTDIR/postgres_scanner.duckdb_extension"
-    fi
-
     "$PGBIN/pg_ctl" -D "$PGDATA" -o "-c listen_addresses=''" -w start
     "$PGBIN/psql" -U coldfront -d postgres -c "CREATE DATABASE coldfront OWNER coldfront"
     # NOLOGIN group role pg_duckdb gates DuckDB on. Members (granted via
@@ -175,6 +145,30 @@ EOF
             -c "CREATE ROLE \"${DUCKDB_ROLE}\" NOLOGIN" 2>/dev/null || true
     fi
     "$PGBIN/pg_ctl" -D "$PGDATA" -m fast -w stop
+fi
+
+# Place this image's DuckDB extensions (the patched duckdb-iceberg, avro, httpfs,
+# azure, and the patched postgres_scanner) into DuckDB's per-data-dir extension
+# cache at every start, so a data directory an earlier image created gets them
+# at the path this image's DuckDB version reads. Autoinstall is on, so DuckDB
+# would otherwise download the stock builds from extensions.duckdb.org. The
+# version/platform subpath is pinned in lockstep with the iceberg-builder's
+# OVERRIDE_GIT_DESCRIBE.
+if [ -f /opt/coldfront/iceberg/iceberg.duckdb_extension ]; then
+    # COLDFRONT_DUCKDB_PLATFORM is baked into the image (linux_<arch>). The
+    # fallback derives it from the running arch so it never silently points at
+    # the wrong-arch dir: x86_64→linux_amd64, aarch64→linux_arm64.
+    case "$(uname -m)" in
+        x86_64)  _cf_default_platform=linux_amd64 ;;
+        aarch64) _cf_default_platform=linux_arm64 ;;
+        *)       _cf_default_platform="linux_$(uname -m)" ;;
+    esac
+    EXTDIR="$PGDATA/pg_duckdb/extensions/${COLDFRONT_DUCKDB_VERSION:-v2.0.1}/${COLDFRONT_DUCKDB_PLATFORM:-$_cf_default_platform}"
+    mkdir -p "$EXTDIR"
+    for _cf_ext in iceberg avro httpfs azure postgres_scanner; do
+        [ -f "/opt/coldfront/iceberg/$_cf_ext.duckdb_extension" ] && \
+            cp "/opt/coldfront/iceberg/$_cf_ext.duckdb_extension" "$EXTDIR/$_cf_ext.duckdb_extension"
+    done
 fi
 
 # The DuckDB secret file lives in the container's writable layer, so at every
