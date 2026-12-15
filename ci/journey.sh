@@ -3436,6 +3436,39 @@ story_ext_requires() {
 }
 
 # ───────────────────────────────────────────────────────────────────────────
+# Story: TC-298, the extension's update path. Each earlier coldfront version
+# PostgreSQL can install updates to the current one through ALTER EXTENSION
+# coldfront UPDATE and ends with the functions and tables a new install has,
+# each compared in a throwaway database of its own. ci/matrix.sh preflight 12
+# keeps the scripts a release shipped as that release shipped them.
+# ───────────────────────────────────────────────────────────────────────────
+story_ext_update_path() {
+    step "TC-298: each earlier coldfront version updates to the current one, with a new install's definitions"
+    local shape cur new v
+    shape="SET search_path = pg_catalog; SELECT md5(string_agg(d, E'\n' ORDER BY d)) FROM (
+             SELECT p.oid::regprocedure::text || coalesce(p.proacl::text, '') || pg_get_functiondef(p.oid) AS d
+               FROM pg_proc p WHERE p.pronamespace = 'coldfront'::regnamespace AND p.prokind <> 'a'
+             UNION ALL
+             SELECT c.relname || '.' || a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
+               FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+              WHERE c.relnamespace = 'coldfront'::regnamespace AND a.attnum > 0 AND NOT a.attisdropped) s;"
+    cur=$(q "$HOST" "SELECT default_version FROM pg_available_extensions WHERE name = 'coldfront';")
+    q "$HOST" "DROP DATABASE IF EXISTS tc298_new;" >/dev/null
+    q "$HOST" "CREATE DATABASE tc298_new;" >/dev/null
+    new=$(qdb tc298_new "CREATE EXTENSION pg_duckdb; CREATE EXTENSION coldfront; $shape" | tail -1)
+    q "$HOST" "DROP DATABASE tc298_new;" >/dev/null
+    assert_ne "TC-298: an earlier version is installable" "" \
+        "$(q "$HOST" "SELECT string_agg(version, ' ') FROM pg_available_extension_versions WHERE name = 'coldfront' AND version <> '$cur';")"
+    for v in $(q "$HOST" "SELECT version FROM pg_available_extension_versions WHERE name = 'coldfront' AND version <> '$cur' ORDER BY version;"); do
+        q "$HOST" "DROP DATABASE IF EXISTS tc298_old;" >/dev/null
+        q "$HOST" "CREATE DATABASE tc298_old;" >/dev/null
+        assert_eq "TC-298: $v updates to $cur with a new install's functions and tables" "$cur|$new" \
+            "$(qdb tc298_old "CREATE EXTENSION pg_duckdb; CREATE EXTENSION coldfront VERSION '$v'; ALTER EXTENSION coldfront UPDATE; SELECT extversion FROM pg_extension WHERE extname = 'coldfront';" | tail -1)|$(qdb tc298_old "$shape" | tail -1)"
+        q "$HOST" "DROP DATABASE tc298_old;" >/dev/null
+    done
+}
+
+# ───────────────────────────────────────────────────────────────────────────
 # Story — Packaging: load the bundled .duckdb_extension files from a custom
 # duckdb.extension_directory. The Docker image places them under the DEFAULT
 # dir ($PGDATA/pg_duckdb/extensions); an RPM/DEB can't write PGDATA, so it
@@ -9051,6 +9084,7 @@ if [ "$MODE" = "tiered" ]; then
     story_ddl
     story_blocks
     story_ext_requires
+    story_ext_update_path        # TC-298: each earlier coldfront version updates to the current one
     story_ext_directory_guc
     story_concurrency
     story_concurrent_writers

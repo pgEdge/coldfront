@@ -56,6 +56,18 @@ run_logged() {
     return "$rc"
 }
 
+# latest_release: print the newest vX.Y.Z tag, local or on origin, with its
+# tree fetched when this clone lacks it (a CI checkout has no tags). Run from
+# the repository root.
+latest_release() {
+    local rel
+    rel="$( { git tag -l 'v*'; git ls-remote --tags --refs origin 'v*' 2>/dev/null | sed 's|.*refs/tags/||'; } \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -uV | tail -n 1 || true)"
+    [ -n "$rel" ] || return 1
+    git cat-file -e "$rel^{tree}" 2>/dev/null || git fetch -q --depth=1 origin "refs/tags/$rel:refs/tags/$rel" || return 1
+    echo "$rel"
+}
+
 # require_base <pg>: resolve the base image the tree's recipe maps to
 # (ci/base-ref.sh), make sure it is present locally or pullable, and export it
 # as COLDFRONT_BASE for the app build. A base that is neither stops the run here

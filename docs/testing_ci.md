@@ -65,6 +65,9 @@ gate is fast enough to run on every commit and performs the following checks:
 - The compactor module checks: vet, lint, test, and build.
 - The documentation build, `mkdocs build --strict`.
 - The base recipe hash check.
+- The extension script check, which fails when a `coldfront--*.sql` script
+  that the latest release shipped has changed, because a database on that
+  release reaches a later version only through a new upgrade script.
 - The pg_regress unit tests.
 - The full user journey on one representative cell: PostgreSQL 18, vanilla,
   tiered mode, and the `s3` backend.
