@@ -6889,8 +6889,10 @@ story_pg_restart() {
 # upgrade or `compose up -d` after a config change does. DuckDB keeps a static
 # credential's persistent secret under $HOME, in the container's writable layer,
 # so the new container starts without it and the entrypoint's boot step writes
-# it from the storage_secret row. Runs last: the new container can come back on
-# another IP.
+# it from the storage_secret row. A volume an earlier image created holds that
+# image's DuckDB extension folder, so the entrypoint copies this image's builds
+# in at every start, and the first cold read loads them rather than downloading
+# DuckDB's stock ones. Runs last: the new container can come back on another IP.
 # ───────────────────────────────────────────────────────────────────────────
 story_pg_recreate() {
     step "TC-277: container recreated on its data volume; the boot step writes the DuckDB secret; cold reads work"
@@ -6905,6 +6907,9 @@ story_pg_recreate() {
     assert_eq "TC-277: DuckDB keeps persistent secrets in \$HOME/.duckdb/stored_secrets" \
         "$(docker exec "$HOST" sh -c 'echo "$HOME/.duckdb/stored_secrets"')" \
         "$(q "$HOST" "SELECT r['d'] FROM duckdb.query('SELECT current_setting(''secret_directory'') AS d') AS t(r);")"
+    # A data volume an earlier image created holds that image's DuckDB version
+    # folder, not this one's.
+    docker exec "$HOST" sh -c 'cd "$PGDATA/pg_duckdb/extensions" && mv "$COLDFRONT_DUCKDB_VERSION" v0.0.0-earlier-image'
     $COMPOSE up -d --force-recreate --no-deps db >/dev/null 2>&1
     pg_wait "$HOST" || return
     if ! vended_creds; then
@@ -6912,6 +6917,8 @@ story_pg_recreate() {
         else fail "TC-277: boot step did not write the DuckDB storage secret"; fi
     fi
     assert_eq "TC-277: cold row count unchanged after the recreation" "$before" "$(q "$HOST" "$cold")"
+    assert_eq "TC-277: the cold read loaded this image's duckdb-iceberg, not a downloaded stock build" "1" \
+        "$(docker exec "$HOST" sh -c 'sha256sum "$PGDATA/pg_duckdb/extensions/$COLDFRONT_DUCKDB_VERSION/$COLDFRONT_DUCKDB_PLATFORM/iceberg.duckdb_extension" /opt/coldfront/iceberg/iceberg.duckdb_extension | cut -d" " -f1 | sort -u | wc -l')"
 }
 
 # ───────────────────────────────────────────────────────────────────────────
