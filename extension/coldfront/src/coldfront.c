@@ -2901,9 +2901,10 @@ query_has_pg_source_table(Query *query)
  * postgres extension and stream rows directly into the Iceberg writer
  * with no local materialisation.
  *
- * We walk the Query's rtable, build the qualified `<schema>.<table>`
- * string for each non-result RTE_RELATION, and substitute every
- * occurrence in sql with `pglocal.<schema>.<table>`. The substitution is
+ * We walk the Query's rtable, and the rtable of each SELECT entry of its WITH
+ * clause, which DuckDB runs as part of the statement, build the qualified
+ * `<schema>.<table>` string for each non-result RTE_RELATION, and substitute
+ * every occurrence in sql with `pglocal.<schema>.<table>`. The substitution is
  * quote-aware: an occurrence inside a single-quoted string literal is user
  * data, not a table reference, and is left untouched; a word-boundary check
  * keeps a column or alias that merely shares the table's identifier from
@@ -2956,6 +2957,14 @@ prefix_pg_tables_with_pglocal(Query *query, char *sql)
 {
     List     *relids = collect_pg_source_relids(query->rtable, query->resultRelation, NIL);
     ListCell *lc;
+
+    foreach(lc, query->cteList)
+    {
+        Query *cq = (Query *) lfirst_node(CommonTableExpr, lc)->ctequery;
+
+        if (IsA(cq, Query) && cq->commandType == CMD_SELECT)
+            relids = list_concat_unique_oid(relids, collect_pg_source_relids(cq->rtable, 0, NIL));
+    }
 
     foreach(lc, relids)
     {

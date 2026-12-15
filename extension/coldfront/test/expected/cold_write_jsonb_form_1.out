@@ -236,10 +236,10 @@ DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data #> '{a,b
 EXPLAIN (COSTS OFF, VERBOSE)
 WITH w AS (SELECT doc FROM public.src)
 DELETE FROM public.events WHERE ts < '2019-01-01'::timestamptz AND data IN (SELECT doc FROM w);
-                                                                                                                                                              QUERY PLAN                                                                                                                                                              
---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                                                                             QUERY PLAN                                                                                                                                                                             
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Result
-   Output: _exec_iceberg_with_claim('ice.default.events'::text, 'WITH w AS (          SELECT src.doc            FROM src         )  DELETE FROM ice.default.events events   WHERE ((ts < ''2019-01-01 00:00:00+00''::timestamptz) AND ((json((data)::json))::text IN ( SELECT json((w.doc)::json) AS doc            FROM w)))'::text)
+   Output: _exec_iceberg_with_claim('ice.default.events'::text, 'WITH w AS (          SELECT pglocal.public.src.doc            FROM pglocal.public.src         )  DELETE FROM ice.default.events events   WHERE ((ts < ''2019-01-01 00:00:00+00''::timestamptz) AND ((json((data)::json))::text IN ( SELECT json((w.doc)::json) AS doc            FROM w)))'::text)
 (2 rows)
 
 -- The DuckDB statement names pg_duckdb's functions as DuckDB knows them,

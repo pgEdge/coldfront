@@ -4056,7 +4056,8 @@ EOSQL
     # RETURNING, one SELECT entry that PostgreSQL and DuckDB both read, and
     # INSERTs with WITH entries, a nested one whose source has entries of its
     # own and one with a leading clause, which stay appends that take their
-    # claim at COMMIT. Then an entry that returns two columns of one name.
+    # claim at COMMIT. Then an entry that returns two columns of one name, and a
+    # SELECT entry that reads a PostgreSQL table, which DuckDB runs.
     q "$HOST" "SELECT coldfront.create_iceberg_table('public','tc295_dec','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"coldfront_entry_0\",\"type\":\"text\"},{\"name\":\"v\",\"type\":\"text\"}]'::jsonb);" >/dev/null
     O=$(qf "$HOST" <<EOSQL
 CREATE TABLE tc295_q (id bigint);
@@ -4099,7 +4100,12 @@ INSERT INTO tc295_dec (id, v) VALUES (10, 'dup_names');
 INSERT INTO tc295_q VALUES (10);
 WITH s AS (DELETE FROM tc295_q RETURNING id, 1 AS extra, 2 AS extra) DELETE FROM tc295_dec WHERE id IN (SELECT id FROM s);
 SELECT 'DUPNAMES:' || count(*) FROM tc295_dec WHERE v = 'dup_names';
-DROP TABLE tc295_q, tc295_log;
+CREATE TABLE tc295_src (id bigint);
+INSERT INTO tc295_src VALUES (11);
+INSERT INTO tc295_dec (id, v) VALUES (11, 'pg_entry');
+WITH s AS (SELECT id FROM tc295_src) DELETE FROM tc295_dec WHERE id IN (SELECT id FROM s);
+SELECT 'PGENTRY:' || count(*) FROM tc295_dec WHERE v = 'pg_entry';
+DROP TABLE tc295_q, tc295_log, tc295_src;
 EOSQL
 )
     assert_eq "TC-295: a column named like an entry's placeholder is set, not replaced" "set" "$(extract TOKEN "$O")"
@@ -4111,6 +4117,7 @@ EOSQL
     assert_eq "TC-295: an INSERT with WITH entries, nested or not, is an append that claims at COMMIT" "true" "$(extract APPENDCLAIM "$O")"
     assert_eq "TC-295: and reads them" "6,7,8" "$(extract OWNWITH "$O")"
     assert_eq "TC-295: an entry with two columns of one name feeds a cold write" "0" "$(extract DUPNAMES "$O")"
+    assert_eq "TC-295: a SELECT entry that reads a PostgreSQL table feeds a cold write" "0" "$(extract PGENTRY "$O")"
     q "$HOST" "SELECT coldfront.drop_iceberg_table('public','tc295_dec', true);" >/dev/null 2>&1
     q "$HOST" "DELETE FROM events WHERE status LIKE 'tc295%';" >/dev/null 2>&1
 }
