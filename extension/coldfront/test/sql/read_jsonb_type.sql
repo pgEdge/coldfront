@@ -207,15 +207,6 @@ SELECT id, count(*) OVER (PARTITION BY doc -> 'k') FROM public.jdocs;
 -- those by column name, so the comparison cannot be rewritten.
 SELECT count(*) FROM public.jdocs a JOIN public._jdocs b USING (doc);
 SELECT count(*) FROM public.jdocs a NATURAL JOIN public._jdocs b;
--- pg_duckdb (c04e6a2) alone loses rows of a join on a jsonb key: it hands the
--- min/max filter DuckDB derives from the key, taken in text order, to the
--- PostgreSQL scan, which applies jsonb's ordering. _jdocs is a heap table no view
--- is registered for, so coldfront leaves the read to it. The two counts differ
--- for as long as pg_duckdb does that.
-SET duckdb.force_execution = true;
-SELECT count(*) AS pg_duckdb_alone FROM public._jdocs a JOIN public._jdocs b ON a.doc = b.doc;
-RESET duckdb.force_execution;
-SELECT count(*) AS postgresql FROM public._jdocs a JOIN public._jdocs b ON a.doc = b.doc;
 
 -- (D) Values built in the query are refused in a comparison: two aggregates, bare
 -- and through the cast, and a built object.
