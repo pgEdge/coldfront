@@ -1544,13 +1544,10 @@ cf_json_operator(Oid funcid, Oid opno, List *args, Oid restype, bool defer)
  * a parameter reaches it in the same rendering, through jsonb's output function.
  * A value DuckDB computes (-> or #> of a document, a built object) is in its own
  * compact rendering, with a decimal read as a double, so it never matches the
- * other as text. pg_duckdb also hands the min/max filter DuckDB derives from a
- * join key to a PostgreSQL scan, which applies jsonb's ordering to bounds taken in
- * text order and loses rows; DuckDB (v1.5.4) derives that filter only from a plain
- * column or one under an integer cast. So a jsonb comparison compares f(x) of each
- * operand: x::text where both operands are in PostgreSQL's rendering
- * (cf_jsonb_rendered), and DuckDB's json(x), which renders both sides one way,
- * where either is not. Both forms make a join key an expression:
+ * other as text. So a jsonb comparison compares f(x) of each operand: x::text
+ * where both operands are in PostgreSQL's rendering (cf_jsonb_rendered), and
+ * DuckDB's json(x), which renders both sides one way, where either is not. Either
+ * form leaves no jsonb operator for the refusal of those (cf_refuse_jsonb_func):
  *   l = r, l <> r            f(l) = f(r), f(l) <> f(r)
  *   l IS DISTINCT FROM r     f(l) IS DISTINCT FROM f(r)
  *   NULLIF(l, r)             NULLIF(f(l), f(r))::jsonb

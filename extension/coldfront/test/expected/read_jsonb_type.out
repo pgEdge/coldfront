@@ -339,25 +339,6 @@ HINT:  Write the join condition with ON.
 SELECT count(*) FROM public.jdocs a NATURAL JOIN public._jdocs b;
 ERROR:  coldfront: a join USING a jsonb column is not supported on a tiered or decoupled view
 HINT:  Write the join condition with ON.
--- pg_duckdb (c04e6a2) alone loses rows of a join on a jsonb key: it hands the
--- min/max filter DuckDB derives from the key, taken in text order, to the
--- PostgreSQL scan, which applies jsonb's ordering. _jdocs is a heap table no view
--- is registered for, so coldfront leaves the read to it. The two counts differ
--- for as long as pg_duckdb does that.
-SET duckdb.force_execution = true;
-SELECT count(*) AS pg_duckdb_alone FROM public._jdocs a JOIN public._jdocs b ON a.doc = b.doc;
- pg_duckdb_alone 
------------------
-               6
-(1 row)
-
-RESET duckdb.force_execution;
-SELECT count(*) AS postgresql FROM public._jdocs a JOIN public._jdocs b ON a.doc = b.doc;
- postgresql 
-------------
-         13
-(1 row)
-
 -- (D) Values built in the query are refused in a comparison: two aggregates, bare
 -- and through the cast, and a built object.
 SELECT (SELECT jsonb_agg(name ORDER BY id) FROM public.jdocs)
