@@ -227,7 +227,7 @@ EXPLAIN (COSTS OFF, VERBOSE)
                    ->  Result
            ->  Seq Scan on coldfront._dummy_dml_target
                  Output: _dummy_dml_target.anchor, _dummy_dml_target.ctid
-                 Filter: (_exec_iceberg_with_claim('ice.default.iceplain'::text, format('WITH a AS (%1$s) INSERT INTO ice.default.iceplain (id, ts, status)  SELECT a.id,             a.ts,             a.status            FROM a'::text, (InitPlan expr_1).col1)) IS NULL)
+                 Filter: (_exec_iceberg_with_claim('ice.default.iceplain'::text, format('INSERT INTO ice.default.iceplain (id, ts, status)  WITH a AS (%1$s) SELECT a.id,             a.ts,             a.status            FROM a'::text, (InitPlan expr_1).col1)) IS NULL)
 (11 rows)
 
 CREATE TABLE public.staging (id int, ts timestamptz, status text);
@@ -237,7 +237,7 @@ EXPLAIN (COSTS OFF, VERBOSE)
                                                                                                                            QUERY PLAN                                                                                                                            
 -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Result
-   Output: _exec_dual_cold('ice.default.iceplain'::text, format('WITH moved AS (%1$s)  INSERT INTO ice.default.iceplain (id, ts, status)  SELECT moved.id,             moved.ts,             moved.status            FROM moved'::text, (InitPlan expr_1).col1))
+   Output: _exec_dual_cold('ice.default.iceplain'::text, format('INSERT INTO ice.default.iceplain (id, ts, status)  WITH moved AS (%1$s)  SELECT moved.id,             moved.ts,             moved.status            FROM moved'::text, (InitPlan expr_1).col1))
    CTE moved
      ->  Delete on public.staging
            Output: staging.id, staging.ts, staging.status
@@ -263,7 +263,7 @@ EXPLAIN (COSTS OFF, VERBOSE)
                                                                                                          QUERY PLAN                                                                                                          
 -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Result
-   Output: _exec_dual_cold('ice.default.icedoc'::text, format('WITH moved AS (%1$s)  INSERT INTO ice.default.icedoc (id, doc)  SELECT moved.id,             moved.doc            FROM moved'::text, (InitPlan expr_1).col1))
+   Output: _exec_dual_cold('ice.default.icedoc'::text, format('INSERT INTO ice.default.icedoc (id, doc)  WITH moved AS (%1$s)  SELECT moved.id,             moved.doc            FROM moved'::text, (InitPlan expr_1).col1))
    CTE moved
      ->  Delete on public.staging_doc
            Output: staging_doc.id, staging_doc.doc
@@ -292,7 +292,7 @@ EXPLAIN (COSTS OFF, VERBOSE)
                    ->  Result
            ->  Seq Scan on coldfront._dummy_dml_target
                  Output: _dummy_dml_target.anchor, _dummy_dml_target.ctid
-                 Filter: (_exec_iceberg_with_claim('ice.default.icedoc'::text, format('WITH src AS (%1$s) INSERT INTO ice.default.icedoc (id, doc)  SELECT src.id,             src.doc            FROM src'::text, (InitPlan expr_1).col1)) IS NULL)
+                 Filter: (_exec_iceberg_with_claim('ice.default.icedoc'::text, format('INSERT INTO ice.default.icedoc (id, doc)  WITH src AS (%1$s) SELECT src.id,             src.doc            FROM src'::text, (InitPlan expr_1).col1)) IS NULL)
 (11 rows)
 
 DELETE FROM coldfront.tiered_views WHERE relname = 'icedoc';

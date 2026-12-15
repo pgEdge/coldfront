@@ -4057,7 +4057,10 @@ EOSQL
     # The entries' shapes: a column named like the placeholder for an entry's
     # rows, a nested entry named like a top-level one, an unused outer entry
     # beside a nested write's own entry of the same name, an entry with no
-    # RETURNING, and one SELECT entry that PostgreSQL and DuckDB both read.
+    # RETURNING, one SELECT entry that PostgreSQL and DuckDB both read, and
+    # INSERTs with WITH entries, a nested one whose source has entries of its
+    # own and one with a leading clause, which stay appends that take their
+    # claim at COMMIT.
     q "$HOST" "SELECT coldfront.create_iceberg_table('public','tc295_dec','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"coldfront_entry_0\",\"type\":\"text\"},{\"name\":\"v\",\"type\":\"text\"}]'::jsonb);" >/dev/null
     O=$(qf "$HOST" <<EOSQL
 CREATE TABLE tc295_q (id bigint);
@@ -4084,6 +4087,18 @@ INSERT INTO events (ts, status, data) SELECT '$cut'::timestamptz + i * interval 
 WITH s AS MATERIALIZED (SELECT 'tc295_rnd_' || random()::text AS r)
 UPDATE events SET status = (SELECT r FROM s) WHERE status = 'tc295_rnd';
 SELECT 'DUALSHARED:' || count(DISTINCT status) || '|' || count(*) FROM events WHERE status LIKE 'tc295_rnd_%';
+BEGIN;
+WITH src AS (SELECT 6 AS id),
+     w AS (INSERT INTO tc295_dec (id, v) WITH loc AS (SELECT 7 AS id) SELECT id, 'own_with' FROM loc UNION ALL SELECT id, 'own_with' FROM src)
+SELECT 1;
+WITH top AS (SELECT 8 AS id) INSERT INTO tc295_dec (id, v) SELECT id, 'own_with' FROM top;
+SELECT 'APPENDCLAIM:' || (NOT coldfront._iceberg_async_active() OR count(*) = 0) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid();
+ROLLBACK;
+WITH src AS (SELECT 6 AS id),
+     w AS (INSERT INTO tc295_dec (id, v) WITH loc AS (SELECT 7 AS id) SELECT id, 'own_with' FROM loc UNION ALL SELECT id, 'own_with' FROM src)
+SELECT 1;
+WITH top AS (SELECT 8 AS id) INSERT INTO tc295_dec (id, v) SELECT id, 'own_with' FROM top;
+SELECT 'OWNWITH:' || string_agg(id::text, ',' ORDER BY id) FROM tc295_dec WHERE v = 'own_with';
 DROP TABLE tc295_q, tc295_log;
 EOSQL
 )
@@ -4093,6 +4108,8 @@ EOSQL
     assert_eq "TC-295: an entry with no RETURNING runs beside the cold write" "1|1" "$(extract NORET "$O")"
     assert_eq "TC-295: a SELECT entry both databases read gives them one value" "1" "$(extract SHARED "$O")"
     assert_eq "TC-295: and so does one a dual-tier UPDATE reads on both tiers" "1|2" "$(extract DUALSHARED "$O")"
+    assert_eq "TC-295: an INSERT with WITH entries, nested or not, is an append that claims at COMMIT" "true" "$(extract APPENDCLAIM "$O")"
+    assert_eq "TC-295: and reads them" "6,7,8" "$(extract OWNWITH "$O")"
     q "$HOST" "SELECT coldfront.drop_iceberg_table('public','tc295_dec', true);" >/dev/null 2>&1
     q "$HOST" "DELETE FROM events WHERE status LIKE 'tc295%';" >/dev/null 2>&1
 }

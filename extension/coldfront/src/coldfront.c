@@ -3533,11 +3533,10 @@ cf_entry_tokens(DeparseResult *dr, List *ctes, ColdParamSet *ps, Query *pg_main)
     return modifies;
 }
 
-
 /*
- * The WITH clause that opens a nested write's DuckDB statement: each entry of
- * the statement around it (ps->outer_ctes) that the write reads, its body the
- * rows PostgreSQL's run of the entry returned, or "" when it reads none. Sets
+ * The WITH clause of the entries of the statement around a nested write
+ * (ps->outer_ctes) that the write reads, each with its body the rows
+ * PostgreSQL's run of the entry returned, or "" when it reads none. Sets
  * *modifies when one of them writes PostgreSQL.
  */
 static char *
@@ -3566,6 +3565,57 @@ cf_outer_entries(Query *inner, ColdParamSet *ps, bool *modifies)
     return buf.data;
 }
 
+/*
+ * Make the WITH clause of a nested write's outer entries (cf_outer_entries) its
+ * statement's leading one. The write has none of its own: the dispatcher
+ * refuses a nested write with a WITH clause.
+ */
+static void
+cf_outer_head(DeparseResult *dr, const char *outer)
+{
+    size_t rest_off = (size_t) (dr->rest - dr->orig_sql);
+
+    if (outer[0] == '\0')
+        return;
+    Assert(dr->head_len == 0);
+    dr->orig_sql = psprintf("%s%s", outer, dr->orig_sql);
+    dr->head_len = strlen(outer); /* nosemgrep */
+    dr->rest     = dr->orig_sql + dr->head_len + rest_off;
+}
+
+/*
+ * A cold INSERT with its leading WITH clause (dr) moved behind the target and
+ * column list, so the statement opens with INSERT, which
+ * _exec_iceberg_with_claim takes for an append. A source that opens a WITH
+ * clause of its own gets one clause, the leading entries first since the
+ * source's may read them, and RECURSIVE in front when either clause has it.
+ * DEFAULT VALUES takes no WITH clause, so that statement keeps its leading one.
+ */
+static char *
+build_cold_insert(DeparseResult *dr, TieredViewInfo *info, Query *query)
+{
+    const char *src = skip_override_clause(skip_leading_collist(dr->rest), query->override);
+    const char *body = src, *with = dr->orig_sql;
+    size_t      wk, sk, hl = dr->head_len;
+
+    if (dr->head_len == 0 || strncmp(src, "DEFAULT VALUES", 14) == 0) /* nosemgrep */
+        return build_cold_dml(dr, info, query);
+    if (strncmp(src, "WITH ", 5) == 0) /* nosemgrep */
+    {
+        wk = strncmp(with, "WITH RECURSIVE ", 15) == 0 ? 15 : 5; /* nosemgrep */
+        sk = strncmp(src, "WITH RECURSIVE ", 15) == 0 ? 15 : 5;  /* nosemgrep */
+        while (hl > wk && with[hl - 1] == ' ')
+            hl--;
+        with = psprintf("WITH %s%.*s, ", wk == 15 || sk == 15 ? "RECURSIVE " : "",
+                        (int) (hl - wk), dr->orig_sql + wk);
+        body = src + sk;
+    }
+    else
+        with = pnstrdup(dr->orig_sql, dr->head_len);
+    return normalize_casts_for_duckdb(psprintf("%s%s %.*s%s%s", dr->verb, info->iceberg_table,
+                                               (int) (src - dr->rest), dr->rest, with, body));
+}
+
 /* ---------- per-tier emitters ----------------------------------------- */
 
 static char *
@@ -3585,7 +3635,7 @@ static char *
 emit_cold(Query *query, TieredViewInfo *info, ColdParamSet *ps, bool in_plpgsql)
 {
     DeparseResult  dr, pdr;
-    char          *cold_dml, *call, *outer;
+    char          *cold_dml, *call;
     const char    *head = "";
     Query         *orig = query;
     bool           mixed;
@@ -3603,8 +3653,9 @@ emit_cold(Query *query, TieredViewInfo *info, ColdParamSet *ps, bool in_plpgsql)
         deparse_and_find_prefix(orig, &pdr);
         head = pnstrdup(pdr.orig_sql, pdr.head_len);
     }
-    outer    = cf_outer_entries(query, ps, &mixed);
-    cold_dml = build_cold_dml(&dr, info, query);
+    cf_outer_head(&dr, cf_outer_entries(query, ps, &mixed));
+    cold_dml = query->commandType == CMD_INSERT ? build_cold_insert(&dr, info, query)
+                                                : build_cold_dml(&dr, info, query);
     if (query->commandType == CMD_MERGE)
         cold_dml = rewrite_merge_inserts(cold_dml, query, info, true);
 
@@ -3626,7 +3677,7 @@ emit_cold(Query *query, TieredViewInfo *info, ColdParamSet *ps, bool in_plpgsql)
     /* A PostgreSQL table the statement reads (an INSERT's or a MERGE's source,
      * an UPDATE's FROM, a DELETE's USING) gets the pglocal. prefix, so DuckDB
      * resolves it through the postgres extension. */
-    cold_dml = psprintf("%s%s", outer, prefix_pg_tables_with_pglocal(query, cold_dml));
+    cold_dml = prefix_pg_tables_with_pglocal(query, cold_dml);
 
     /* ALL cold-tier writes — tiered and iceberg-only alike — go through the
      * bakery wrapper. Every iceberg snapshot commit posts to the same
@@ -3667,7 +3718,7 @@ static char *
 emit_dual(Query *query, TieredViewInfo *info, ColdParamSet *ps)
 {
     DeparseResult  dr, cdr;
-    char          *cold_dml, *call, *outer;
+    char          *cold_dml, *call;
     Query         *cold;
     StringInfoData buf;
     bool           modifies = false;
@@ -3680,8 +3731,8 @@ emit_dual(Query *query, TieredViewInfo *info, ColdParamSet *ps)
      * evaluates, the hot half's included, and of those around a nested write
      * that it reads (emit_cold). */
     (void) cf_entry_tokens(&cdr, cold->cteList, ps, query);
-    outer    = cf_outer_entries(cold, ps, &modifies);
-    cold_dml = psprintf("%s%s", outer, build_cold_dml(&cdr, info, cold));
+    cf_outer_head(&cdr, cf_outer_entries(cold, ps, &modifies));
+    cold_dml = build_cold_dml(&cdr, info, cold);
     call     = cold_exec_call(info->iceberg_table, cold_sql_arg(cold_dml, ps, false), true);
 
     initStringInfo(&buf);
