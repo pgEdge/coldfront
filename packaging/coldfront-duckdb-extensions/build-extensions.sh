@@ -47,9 +47,11 @@ git -C "${BUILD_ROOT}/vcpkg" checkout "${VCPKG_REF}"
 "${BUILD_ROOT}/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
 
 # extension set (avro/azure/postgres_scanner refs) + the ColdFront patches live
-# in the repo's docker/ dir; the patches are the base recipe's iceberg ones.
+# in the repo's docker/ dir; the patches are the base recipe's iceberg and
+# postgres_scanner ones.
 cp "${CWD}/docker/iceberg-azure-extension-config-v20.cmake" "$ICE/extension_config.cmake"
 bash "${CWD}/packaging/apply-base-patches.sh" iceberg "$ICE"
+bash "${CWD}/packaging/apply-base-patches.sh" postgres_scanner "$ICE/duckdb/.github/patches/extensions/postgres_scanner"
 
 echo "Building extensions (make release)..."
 (

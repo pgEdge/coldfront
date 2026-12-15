@@ -170,6 +170,11 @@ COPY docker/iceberg-manifest-list-format-version-v20.patch /tmp/iceberg-mlist-fm
 # readers (iceberg-go's compaction scan) match it case-sensitively. See the
 # patch header.
 COPY docker/iceberg-data-file-format-v20.patch /tmp/iceberg-fileformat-v20.patch
+# The bytea[] patch types a bytea[] column that postgres_scanner reads through a
+# query pushed down to PostgreSQL. DuckDB's build fetches postgres_scanner and
+# applies .github/patches/extensions/postgres_scanner/ to it (APPLY_PATCHES),
+# failing when a patch does not apply. See the patch header.
+COPY docker/postgres_scanner-bytea-array-v20.patch /build/duckdb-iceberg/duckdb/.github/patches/extensions/postgres_scanner/
 RUN cd /build/duckdb-iceberg \
  && git apply --check /tmp/iceberg-bakery-v20.patch \
  && git apply        /tmp/iceberg-bakery-v20.patch \

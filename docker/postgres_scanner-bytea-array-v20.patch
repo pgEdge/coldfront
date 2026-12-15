@@ -1,0 +1,33 @@
+# postgres_scanner-bytea-array-v20.patch
+#
+# Applies to: duckdb-postgres @ 8b9d0bbe (the postgres_scanner ref DuckDB
+# v2.0.1 pins), DuckDB v2.0.1.
+#
+# Problem: a query DuckDB pushes down to PostgreSQL as SQL (the default,
+# pg_enable_remote_pushdown) is read through postgres_query, which types each
+# result column by its type OID (PostgresUtils::PostgresOidToName). The map
+# has every built-in array type ColdFront stores except bytea[] (OID 1001), so
+# a bytea[] column falls back to VARCHAR, and the cast back to BLOB[] fails:
+#   Conversion Error: Type VARCHAR with value '{"\\x0102","\\x",NULL}' can't
+#   be cast to the destination type BLOB[]
+# A table scan names the type _bytea from pg_type and reads the same column.
+# Every cold write that reads a PostgreSQL table with a bytea[] column through
+# a pushed-down query fails, among them the archive pass that replays the
+# writes made during its window.
+#
+# Fix: map BYTEAARRAYOID to _bytea, which the array branch of
+# TypeToLogicalType reads as LIST(BLOB), as it does for the table scan.
+#
+diff --git a/src/postgres_utils.cpp b/src/postgres_utils.cpp
+index f38ade9..b1b7df9 100644
+--- a/src/postgres_utils.cpp
++++ b/src/postgres_utils.cpp
+@@ -708,6 +708,8 @@ string PostgresUtils::PostgresOidToName(uint32_t oid) {
+ 		return "_interval";
+ 	case TIMETZARRAYOID:
+ 		return "_timetz";
++	case BYTEAARRAYOID:
++		return "_bytea";
+ 	case BITARRAYOID:
+ 		return "_bit";
+ 	default:

@@ -5,7 +5,8 @@
 # .github/config/extensions/<name>.cmake.
 #
 # This config only selects which extensions to build; docker/Dockerfile.duckdb15-base
-# applies ColdFront's duckdb-iceberg patches before the build.
+# applies ColdFront's duckdb-iceberg patches before the build, and places its
+# postgres_scanner patches where APPLY_PATCHES reads them.
 if (NOT EMSCRIPTEN)
 duckdb_extension_load(avro
     GIT_URL https://github.com/duckdb/duckdb-avro
@@ -22,7 +23,10 @@ duckdb_extension_load(postgres_scanner
     # stream into Iceberg). Built here so it is shipped in the image and never
     # downloaded at runtime: install_extension would block on the network.
     GIT_TAG 8b9d0bbe8de4c57fb90d9e2530f9ce39f8c4baf3
-    SUBMODULES database-connector)
+    SUBMODULES database-connector
+    # ColdFront's patches, which the build places in
+    # .github/patches/extensions/postgres_scanner.
+    APPLY_PATCHES)
 endif()
 
 duckdb_extension_load(iceberg
