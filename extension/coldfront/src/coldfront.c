@@ -3281,12 +3281,13 @@ static char *cf_text_array(char **items, int n);
  * (build_cold_projection): an array's shape is checked, a numeric NaN is NULL,
  * and json and jsonb go as their text. Its DuckDB type is the cast a cold write
  * spells it with; an unbounded numeric is a DOUBLE, as DuckDB's postgres
- * extension reads one from a PostgreSQL table.
+ * extension reads one from a PostgreSQL table. The columns are read by
+ * position, since two of an entry's columns may share a name.
  */
 static char *
 cf_entry_rows_expr(const char *ctename, List *names, List *types, List *typmods)
 {
-    StringInfoData proj;
+    StringInfoData proj, alias;
     int            n      = list_length(names);
     char         **rtypes = palloc(n * sizeof(char *));
     char         **casts  = palloc(n * sizeof(char *));
@@ -3294,6 +3295,7 @@ cf_entry_rows_expr(const char *ctename, List *names, List *types, List *typmods)
     ListCell      *ln, *lt, *lm;
 
     initStringInfo(&proj);
+    initStringInfo(&alias);
     forthree(ln, names, lt, types, lm, typmods)
     {
         Oid         typ  = lfirst_oid(lt);
@@ -3301,8 +3303,10 @@ cf_entry_rows_expr(const char *ctename, List *names, List *types, List *typmods)
         char       *name = strVal(lfirst(ln));
         char       *type = format_type_with_typemod(typ, mod);
         const char *cast = cf_cold_cast(type, false);
-        char       *expr = psprintf("cf_e.%s", quote_identifier(name));
         int         i    = foreach_current_index(ln);
+        char       *expr = psprintf("cf_e.e%d", i + 1);
+
+        appendStringInfo(&alias, "%se%d", i > 0 ? ", " : "", i + 1);
 
         if (pg_str_endswith(type, "[]"))
             expr = psprintf("coldfront._cold_list(%s, %s)", expr, quote_literal_cstr(name));
@@ -3320,9 +3324,9 @@ cf_entry_rows_expr(const char *ctename, List *names, List *types, List *typmods)
         cols[i]   = name;
     }
     return psprintf("(SELECT coldfront._cold_entry_sql(array_agg(coldfront._canonical_jsonb(cf_r)), "
-                    "%s, %s, %s) FROM (SELECT %s FROM %s AS cf_e) AS cf_r)",
+                    "%s, %s, %s) FROM (SELECT %s FROM %s AS cf_e(%s)) AS cf_r)",
                     cf_text_array(rtypes, n), cf_text_array(casts, n), cf_text_array(cols, n),
-                    proj.data, quote_identifier(ctename));
+                    proj.data, quote_identifier(ctename), alias.data);
 }
 
 /* Add an entry's rows expression to ps and return the token that stands for it. */

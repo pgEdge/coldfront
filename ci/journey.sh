@@ -4056,7 +4056,7 @@ EOSQL
     # RETURNING, one SELECT entry that PostgreSQL and DuckDB both read, and
     # INSERTs with WITH entries, a nested one whose source has entries of its
     # own and one with a leading clause, which stay appends that take their
-    # claim at COMMIT.
+    # claim at COMMIT. Then an entry that returns two columns of one name.
     q "$HOST" "SELECT coldfront.create_iceberg_table('public','tc295_dec','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"coldfront_entry_0\",\"type\":\"text\"},{\"name\":\"v\",\"type\":\"text\"}]'::jsonb);" >/dev/null
     O=$(qf "$HOST" <<EOSQL
 CREATE TABLE tc295_q (id bigint);
@@ -4095,6 +4095,10 @@ WITH src AS (SELECT 6 AS id),
 SELECT 1;
 WITH top AS (SELECT 8 AS id) INSERT INTO tc295_dec (id, v) SELECT id, 'own_with' FROM top;
 SELECT 'OWNWITH:' || string_agg(id::text, ',' ORDER BY id) FROM tc295_dec WHERE v = 'own_with';
+INSERT INTO tc295_dec (id, v) VALUES (10, 'dup_names');
+INSERT INTO tc295_q VALUES (10);
+WITH s AS (DELETE FROM tc295_q RETURNING id, 1 AS extra, 2 AS extra) DELETE FROM tc295_dec WHERE id IN (SELECT id FROM s);
+SELECT 'DUPNAMES:' || count(*) FROM tc295_dec WHERE v = 'dup_names';
 DROP TABLE tc295_q, tc295_log;
 EOSQL
 )
@@ -4106,6 +4110,7 @@ EOSQL
     assert_eq "TC-295: and so does one a dual-tier UPDATE reads on both tiers" "1|2" "$(extract DUALSHARED "$O")"
     assert_eq "TC-295: an INSERT with WITH entries, nested or not, is an append that claims at COMMIT" "true" "$(extract APPENDCLAIM "$O")"
     assert_eq "TC-295: and reads them" "6,7,8" "$(extract OWNWITH "$O")"
+    assert_eq "TC-295: an entry with two columns of one name feeds a cold write" "0" "$(extract DUPNAMES "$O")"
     q "$HOST" "SELECT coldfront.drop_iceberg_table('public','tc295_dec', true);" >/dev/null 2>&1
     q "$HOST" "DELETE FROM events WHERE status LIKE 'tc295%';" >/dev/null 2>&1
 }

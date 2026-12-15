@@ -64,9 +64,9 @@ EXPLAIN (COSTS OFF, VERBOSE)
                  Output: staging.ctid
    InitPlan 2
      ->  Aggregate
-           Output: _cold_entry_sql(array_agg(_canonical_jsonb(ROW(cf_e.id))), '{integer}'::text[], '{integer}'::text[], '{id}'::text[])
+           Output: _cold_entry_sql(array_agg(_canonical_jsonb(ROW(cf_e.e1))), '{integer}'::text[], '{integer}'::text[], '{id}'::text[])
            ->  CTE Scan on gone cf_e
-                 Output: cf_e.id
+                 Output: cf_e.e1
 (12 rows)
 
 EXPLAIN (COSTS OFF, VERBOSE)
@@ -84,9 +84,9 @@ EXPLAIN (COSTS OFF, VERBOSE)
      ->  Update on coldfront._dummy_dml_target
            InitPlan 2
              ->  Aggregate
-                   Output: _cold_entry_sql(array_agg(_canonical_jsonb(ROW(cf_e.id))), '{integer}'::text[], '{integer}'::text[], '{id}'::text[])
+                   Output: _cold_entry_sql(array_agg(_canonical_jsonb(ROW(cf_e.e1))), '{integer}'::text[], '{integer}'::text[], '{id}'::text[])
                    ->  CTE Scan on gone cf_e
-                         Output: cf_e.id
+                         Output: cf_e.e1
            ->  Seq Scan on coldfront._dummy_dml_target
                  Output: _dummy_dml_target.anchor, _dummy_dml_target.ctid
                  Filter: (_exec_dual_cold('ice.default.events'::text, format('WITH gone AS (%1$s)  UPDATE ice.default.events events SET status = ''gone''::text   WHERE (id IN ( SELECT gone.id            FROM gone))'::text, (InitPlan 2).col1)) IS NULL)

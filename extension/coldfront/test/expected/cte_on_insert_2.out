@@ -244,9 +244,9 @@ EXPLAIN (COSTS OFF, VERBOSE)
                  Output: staging.ctid
    InitPlan 2
      ->  Aggregate
-           Output: _cold_entry_sql(array_agg(_canonical_jsonb(ROW(cf_e.id, cf_e.ts, cf_e.status))), '{integer,"timestamp with time zone",text}'::text[], '{integer,timestamptz,text}'::text[], '{id,ts,status}'::text[])
+           Output: _cold_entry_sql(array_agg(_canonical_jsonb(ROW(cf_e.e1, cf_e.e2, cf_e.e3))), '{integer,"timestamp with time zone",text}'::text[], '{integer,timestamptz,text}'::text[], '{id,ts,status}'::text[])
            ->  CTE Scan on moved cf_e
-                 Output: cf_e.id, cf_e.ts, cf_e.status
+                 Output: cf_e.e1, cf_e.e2, cf_e.e3
 (12 rows)
 
 -- Such an entry's jsonb column, and that of an entry around a nested INSERT,
@@ -270,9 +270,9 @@ EXPLAIN (COSTS OFF, VERBOSE)
                  Output: staging_doc.ctid
    InitPlan 2
      ->  Aggregate
-           Output: _cold_entry_sql(array_agg(_canonical_jsonb(ROW(cf_e.id, (cf_e.doc)::text))), '{integer,text}'::text[], '{integer,json}'::text[], '{id,doc}'::text[])
+           Output: _cold_entry_sql(array_agg(_canonical_jsonb(ROW(cf_e.e1, (cf_e.e2)::text))), '{integer,text}'::text[], '{integer,json}'::text[], '{id,doc}'::text[])
            ->  CTE Scan on moved cf_e
-                 Output: cf_e.id, cf_e.doc
+                 Output: cf_e.e1, cf_e.e2
 (12 rows)
 
 EXPLAIN (COSTS OFF, VERBOSE)
