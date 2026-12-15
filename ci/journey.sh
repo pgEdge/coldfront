@@ -8886,14 +8886,17 @@ story_row_group_pruning() {
     step "TC-192: a time band skips the row groups outside it"
     local m="(date_trunc('month', now() AT TIME ZONE 'UTC') - interval '2 months') AT TIME ZONE 'UTC'"
     q "$HOST" "SELECT coldfront.create_iceberg_table('public','tcrg','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"ts\",\"type\":\"timestamptz\"},{\"name\":\"v\",\"type\":\"integer\"}]'::jsonb, '{month(ts)}');" >/dev/null 2>&1
-    # 300,000 rows one second apart, three and a half days inside one month: one
-    # file, several row groups, each covering its own span of ts.
+    # DuckDB cuts a row group at 128 MB, about six million rows this narrow, or
+    # at the table's write.parquet.row-group-size. 300,000 rows one second apart,
+    # three and a half days inside one month, in groups of 50,000: one file, six
+    # row groups, each covering its own span of ts.
+    q "$HOST" "SELECT coldfront.ensure_attached(); SELECT duckdb.raw_query('CALL set_iceberg_table_properties(ice.public.tcrg, {''write.parquet.row-group-size'': ''50000''})');" >/dev/null
     q "$HOST" "INSERT INTO public.tcrg SELECT i, ($m) + (i * interval '1 second'), i FROM generate_series(1, 300000) i;" >/dev/null 2>&1
     assert_eq "TC-192: 300,000 rows in one file" "1" "$(ice_files ice.public.tcrg '\.parquet')"
     # One session: the profile settings, the read, and the profile it wrote. The
     # ICEBERG_SCAN node carries the row-group counters.
     local counters
-    counters=$(q "$HOST" "SELECT duckdb.raw_query('SET custom_profiling_settings = ''{\"OPERATOR_TYPE\": \"true\", \"OPERATOR_ROW_GROUPS_SCANNED\": \"true\", \"OPERATOR_TOTAL_ROW_GROUPS_TO_SCAN\": \"true\"}'''); SELECT duckdb.raw_query('SET enable_profiling = ''json'''); SELECT duckdb.raw_query('SET profiling_output = ''/tmp/tc192.json'''); SELECT count(*) FROM public.tcrg WHERE ts >= ($m) + interval '1 hour' AND ts < ($m) + interval '2 hours'; SELECT duckdb.raw_query('SET enable_profiling = ''no_output'''); SELECT (j->>'operator_row_groups_scanned') || ' ' || (j->>'operator_total_row_groups_to_scan') FROM jsonb_path_query_first(pg_read_file('/tmp/tc192.json')::jsonb, '\$.** ? (@.operator_name == \"ICEBERG_SCAN\")') AS j;" | tail -1)
+    counters=$(q "$HOST" "SELECT duckdb.raw_query('SET tracked_metrics = [''operator.*'']'); SELECT duckdb.raw_query('SET enable_profiling = ''json'''); SELECT duckdb.raw_query('SET profiling_output = ''/tmp/tc192.json'''); SELECT count(*) FROM public.tcrg WHERE ts >= ($m) + interval '1 hour' AND ts < ($m) + interval '2 hours'; SELECT duckdb.raw_query('SET enable_profiling = ''no_output'''); SELECT (j->>'row_groups_scanned') || ' ' || (j->>'total_row_groups_to_scan') FROM jsonb_path_query_first(pg_read_file('/tmp/tc192.json')::jsonb, '\$.** ? (@.name == \"ICEBERG_SCAN\")') AS j;" | tail -1)
     local scanned=${counters% *} total=${counters#* }
     assert_gt "TC-192: the file holds more than one row group" 1 "$total"
     assert_gt "TC-192: the band read at least one row group" 0 "$scanned"
@@ -8919,9 +8922,9 @@ story_vector_probe_pruning() {
     q "$HOST" "INSERT INTO coldfront.vector_config (schema_name, table_name, column_name, nlist, nprobe) VALUES ('public','tcvp','embedding',2,1);" >/dev/null
     q "$HOST" "INSERT INTO coldfront.vector_centroids (schema_name, table_name, column_name, generation, centroid_id, centroid) VALUES ('public','tcvp','embedding',1,0,ARRAY[100,100,100]::real[]),('public','tcvp','embedding',1,1,ARRAY[-100,-100,-100]::real[]);" >/dev/null
     q "$HOST" "UPDATE coldfront.vector_config SET generation = 1 WHERE table_name = 'tcvp';" >/dev/null
-    # 300,000 rows alternating between the clusters, in one write: one file with
-    # several row groups, and the write's own ORDER BY is what puts each cluster's
-    # rows together.
+    # 300,000 rows alternating between the clusters, in one write: one file cut
+    # into the 2048-row groups a clustered table sets (write.parquet.row-group-size),
+    # and the write's own ORDER BY is what puts each cluster's rows together.
     q "$HOST" "INSERT INTO public.tcvp SELECT i, now(), (CASE WHEN i % 2 = 0 THEN '[100,100,' || (100 + i % 7) || ']' ELSE '[-100,-100,' || (-100 - i % 7) || ']' END)::vector FROM generate_series(1, 300000) i;" >/dev/null 2>&1
     assert_eq "TC-193: 300,000 rows in one file" "1" "$(ice_files ice.public.tcvp '\.parquet')"
     # One session: the profile settings, the probe, and the profile it wrote. The
@@ -8929,9 +8932,9 @@ story_vector_probe_pruning() {
     # unassigned arm second, each read on its own (strict jsonpath: lax .**
     # yields every array element twice).
     local counters s1 t1 t2
-    counters=$(q "$HOST" "SELECT duckdb.raw_query('SET custom_profiling_settings = ''{\"OPERATOR_TYPE\": \"true\", \"OPERATOR_ROW_GROUPS_SCANNED\": \"true\", \"OPERATOR_TOTAL_ROW_GROUPS_TO_SCAN\": \"true\"}'''); SELECT duckdb.raw_query('SET enable_profiling = ''json'''); SELECT duckdb.raw_query('SET profiling_output = ''/tmp/tc193.json'''); SELECT id FROM public.tcvp ORDER BY embedding <=> ARRAY[100,100,100]::real[] LIMIT 1; SELECT duckdb.raw_query('SET enable_profiling = ''no_output'''); SELECT string_agg((j->>'operator_row_groups_scanned') || ' ' || (j->>'operator_total_row_groups_to_scan'), ' ' ORDER BY o) FROM jsonb_path_query(pg_read_file('/tmp/tc193.json')::jsonb, 'strict \$.** ? (@.operator_name == \"ICEBERG_SCAN\")') WITH ORDINALITY AS t(j, o);" | tail -1)
+    counters=$(q "$HOST" "SELECT duckdb.raw_query('SET tracked_metrics = [''operator.*'']'); SELECT duckdb.raw_query('SET enable_profiling = ''json'''); SELECT duckdb.raw_query('SET profiling_output = ''/tmp/tc193.json'''); SELECT id FROM public.tcvp ORDER BY embedding <=> ARRAY[100,100,100]::real[] LIMIT 1; SELECT duckdb.raw_query('SET enable_profiling = ''no_output'''); SELECT string_agg((j->>'row_groups_scanned') || ' ' || (j->>'total_row_groups_to_scan'), ' ' ORDER BY o) FROM jsonb_path_query(pg_read_file('/tmp/tc193.json')::jsonb, 'strict \$.** ? (@.name == \"ICEBERG_SCAN\")') WITH ORDINALITY AS t(j, o);" | tail -1)
     read -r s1 t1 _ t2 <<< "$counters"
-    assert_gt "TC-193: the file holds more than one row group" 1 "$t1"
+    assert_gt "TC-193: the write cut 2048-row groups" 100 "$t1"
     assert_gt "TC-193: the probe arm read at least one row group" 0 "$s1"
     assert_gt "TC-193: the probe arm skipped the row groups of the cluster it did not visit" "$s1" "$t1"
     assert_eq "TC-193: the unassigned arm scanned nothing" "0" "$t2"

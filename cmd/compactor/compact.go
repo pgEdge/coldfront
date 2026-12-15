@@ -567,10 +567,12 @@ func (b keyBand) tasks(tasks []table.FileScanTask, field iceberg.NestedField) []
 // bandScan returns a scan of the rows of tbl that filter keeps, read by one
 // worker: each worker can hold the decoded rows of a whole file, and the rows
 // with a NULL key go to the writer as they are read, however many there are.
-// DuckDB 1.5.4 writes a vector column's pages above the Parquet reader's
-// default limits of 64 MiB compressed and 256 MiB uncompressed: a page of
-// 1,024-dimension vectors that vector_train rewrote held 107 MB compressed.
-// Parquet records a page's size as an int32.
+// DuckDB (v2.0.1) writes a column chunk as data pages of up to 100 MB
+// uncompressed, and a clustered table's 2048-row chunk of a vector column
+// holds 2048 x dimensions x 4 bytes, above the Parquet reader's default limit
+// of 64 MiB compressed beyond 8,192 dimensions (pgvector stores 16,000). The
+// limits are raised to the most a page can hold: Parquet records a page's
+// size as an int32.
 func bandScan(tbl *table.Table, filter iceberg.BooleanExpression) *table.Scan {
 	limit := strconv.Itoa(math.MaxInt32)
 	return tbl.Scan(table.WithRowFilter(filter), table.WithMaxConcurrency(1), table.WithOptions(iceberg.Properties{
