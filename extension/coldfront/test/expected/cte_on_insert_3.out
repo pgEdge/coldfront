@@ -250,6 +250,54 @@ EXPLAIN (COSTS OFF, VERBOSE)
                  Output: cf_e.id, cf_e.ts, cf_e.status
 (12 rows)
 
+-- Such an entry's jsonb column, and that of an entry around a nested INSERT,
+-- reaches DuckDB in the text PostgreSQL renders, which a cold write stores.
+CREATE TABLE public._ice_doc (id int, doc jsonb);
+CREATE VIEW public.icedoc AS SELECT * FROM public._ice_doc;
+INSERT INTO coldfront.tiered_views(schema_name, relname, iceberg_table, is_iceberg_only)
+VALUES ('public', 'icedoc', 'ice.default.icedoc', true);
+CREATE TABLE public.staging_doc (id int, doc jsonb);
+EXPLAIN (COSTS OFF, VERBOSE)
+  WITH moved AS (DELETE FROM public.staging_doc RETURNING id, doc)
+  INSERT INTO public.icedoc SELECT id, doc FROM moved;
+                                                                                                         QUERY PLAN                                                                                                          
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Result
+   Output: _exec_dual_cold('ice.default.icedoc'::text, format('WITH moved AS (%1$s)  INSERT INTO ice.default.icedoc (id, doc)  SELECT moved.id,             moved.doc            FROM moved'::text, (InitPlan expr_1).col1))
+   CTE moved
+     ->  Delete on public.staging_doc
+           Output: staging_doc.id, staging_doc.doc
+           ->  Seq Scan on public.staging_doc
+                 Output: staging_doc.ctid
+   InitPlan expr_1
+     ->  Aggregate
+           Output: _cold_entry_sql(array_agg(_canonical_jsonb(ROW(cf_e.id, (cf_e.doc)::text))), '{integer,text}'::text[], '{integer,json}'::text[], '{id,doc}'::text[])
+           ->  CTE Scan on moved cf_e
+                 Output: cf_e.id, cf_e.doc
+(12 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE)
+  WITH src AS (SELECT 1 AS id, jsonb_build_object('b', 1, 'a', 2) AS doc),
+       i AS (INSERT INTO public.icedoc SELECT id, doc FROM src)
+  SELECT 1;
+                                                                                                                                                                                       QUERY PLAN                                                                                                                                                                                       
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Result
+   Output: 1
+   CTE i
+     ->  Update on coldfront._dummy_dml_target
+           InitPlan expr_1
+             ->  Aggregate
+                   Output: _cold_entry_sql(array_agg(_canonical_jsonb(ROW(1, ((concat('{'::text, (to_json('a'::text))::text, ':'::text, COALESCE((to_json(2))::text, 'null'::text), ','::text, (to_json('b'::text))::text, ':'::text, COALESCE((to_json(1))::text, 'null'::text), '}'::text))::jsonb)::text))), '{integer,text}'::text[], '{integer,json}'::text[], '{id,doc}'::text[])
+                   ->  Result
+           ->  Seq Scan on coldfront._dummy_dml_target
+                 Output: _dummy_dml_target.anchor, _dummy_dml_target.ctid
+                 Filter: (_exec_iceberg_with_claim('ice.default.icedoc'::text, format('WITH src AS (%1$s) INSERT INTO ice.default.icedoc (id, doc)  SELECT src.id,             src.doc            FROM src'::text, (InitPlan expr_1).col1)) IS NULL)
+(11 rows)
+
+DELETE FROM coldfront.tiered_views WHERE relname = 'icedoc';
+DROP VIEW public.icedoc;
+DROP TABLE public._ice_doc, public.staging_doc;
 -- Cleanup.
 DELETE FROM coldfront.tiered_views;
 DROP VIEW public.iceplain;

@@ -109,6 +109,23 @@ CREATE TABLE public.staging (id int, ts timestamptz, status text);
 EXPLAIN (COSTS OFF, VERBOSE)
   WITH moved AS (DELETE FROM public.staging RETURNING id, ts, status)
   INSERT INTO public.iceplain SELECT id, ts, status FROM moved;
+-- Such an entry's jsonb column, and that of an entry around a nested INSERT,
+-- reaches DuckDB in the text PostgreSQL renders, which a cold write stores.
+CREATE TABLE public._ice_doc (id int, doc jsonb);
+CREATE VIEW public.icedoc AS SELECT * FROM public._ice_doc;
+INSERT INTO coldfront.tiered_views(schema_name, relname, iceberg_table, is_iceberg_only)
+VALUES ('public', 'icedoc', 'ice.default.icedoc', true);
+CREATE TABLE public.staging_doc (id int, doc jsonb);
+EXPLAIN (COSTS OFF, VERBOSE)
+  WITH moved AS (DELETE FROM public.staging_doc RETURNING id, doc)
+  INSERT INTO public.icedoc SELECT id, doc FROM moved;
+EXPLAIN (COSTS OFF, VERBOSE)
+  WITH src AS (SELECT 1 AS id, jsonb_build_object('b', 1, 'a', 2) AS doc),
+       i AS (INSERT INTO public.icedoc SELECT id, doc FROM src)
+  SELECT 1;
+DELETE FROM coldfront.tiered_views WHERE relname = 'icedoc';
+DROP VIEW public.icedoc;
+DROP TABLE public._ice_doc, public.staging_doc;
 
 -- Cleanup.
 DELETE FROM coldfront.tiered_views;
