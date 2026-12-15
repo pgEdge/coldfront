@@ -7916,12 +7916,42 @@ is_dual_tier_write(Query *parse)
     return false;
 }
 
+/*
+ * pg_duckdb (v1.2.3, DuckdbPlanNode) tops a scrollable cursor's finished plan
+ * with a Material, which keeps its CustomScan's target list: Vars on the scan's
+ * custom_scan_tlist (INDEX_VAR), which EXPLAIN VERBOSE cannot resolve at the
+ * Material ("bogus varno: -3"). Give the Material the target list
+ * set_plan_references builds for one (set_dummy_tlist_references): a Var on
+ * its input (OUTER_VAR) per entry.
+ */
+static void
+cf_fix_scroll_material(Plan *plan)
+{
+    List     *tlist = NIL;
+    ListCell *lc;
+
+    if (!IsA(plan, Material) || outerPlan(plan) == NULL || !IsA(outerPlan(plan), CustomScan))
+        return;
+    foreach(lc, plan->targetlist)
+    {
+        TargetEntry *tle = flatCopyTargetEntry(lfirst_node(TargetEntry, lc));
+        Var         *var = makeVarFromTargetEntry(OUTER_VAR, tle);
+
+        var->varnosyn    = IsA(tle->expr, Var) ? ((Var *) tle->expr)->varnosyn : 0;
+        var->varattnosyn = IsA(tle->expr, Var) ? ((Var *) tle->expr)->varattnosyn : 0;
+        tle->expr = (Expr *) var;
+        tlist = lappend(tlist, tle);
+    }
+    plan->targetlist = tlist;
+}
+
 static PlannedStmt *
 coldfront_planner(Query *parse, const char *query_string, int cursor_options,
                   ParamListInfo bound_params CF_PLANNER_ES_PARAM)
 {
-    bool reads = parse->commandType == CMD_SELECT && coldfront_registry_present() &&
-                 query_reads_tiered_view(parse);
+    bool         reads = parse->commandType == CMD_SELECT && coldfront_registry_present() &&
+                         query_reads_tiered_view(parse);
+    PlannedStmt *stmt;
 
     /* A dual-tier write writes both tiers, so clear pg_duckdb's mixed-write
      * guard for this transaction (GUC_ACTION_LOCAL resets it at tx end) before
@@ -7972,7 +8002,10 @@ coldfront_planner(Query *parse, const char *query_string, int cursor_options,
             parse = (Query *) cf_json_builder_mutator((Node *) parse, &jc);
         }
     }
-    return cf_next_planner(parse, query_string, cursor_options, bound_params CF_PLANNER_ES);
+    stmt = cf_next_planner(parse, query_string, cursor_options, bound_params CF_PLANNER_ES);
+    if (cursor_options & CURSOR_OPT_SCROLL)
+        cf_fix_scroll_material(stmt->planTree);
+    return stmt;
 }
 
 void
