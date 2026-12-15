@@ -427,9 +427,12 @@ always uses the current source:
     Compose builds the app image for the version in `PG_MAJOR`. The exported
     port variables apply to every later Compose command in the same shell,
     including the commands in [Verifying the Build](#verifying-the-build).
-    Without them, Compose publishes the ports on every network interface. The command starts a single-node stack for one
-    host. The repository's other Compose files, `docker-compose.matrix.yml`
-    and `docker-compose.mesh.yml`, are for CI rather than for end-user setups.
+    Without them, Compose publishes the ports on every network interface. The
+    command starts a single-node stack for one host, and keeps the PostgreSQL
+    database in the `pgdata` volume, so a container that Compose recreates
+    starts on the existing database. The repository's other Compose files,
+    `docker-compose.matrix.yml` and `docker-compose.mesh.yml`, are for CI
+    rather than for end-user setups.
 
 ### Using Environment Variables
 
@@ -543,6 +546,114 @@ the `local-store` profile and complete the following steps:
    `coldfront.set_storage_secret()`, as the same section describes.
 5. Create a table and tier it to the object store, as
    [Using ColdFront in Tiered Mode](usage_tiered.md) describes.
+
+## Upgrading ColdFront
+
+An upgrade replaces the ColdFront binaries, pg_duckdb, and ColdFront's DuckDB
+extensions, and then updates the SQL objects of the `pg_duckdb` and
+`coldfront` extensions in each database. The rows in PostgreSQL and the
+Iceberg tables in the object store stay where they are. In a distributed
+deployment, stop writes on every node, upgrade every node, and resume writes
+after the last node runs the new release.
+
+An upgrade cannot be undone: pg_duckdb and the `coldfront` extension have no
+downgrade scripts, so back up each database before the upgrade if you may
+need to return to the earlier release.
+
+### Upgrading a Package Installation
+
+Upgrade the ColdFront packages with the package manager, which also upgrades
+the pg_duckdb and DuckDB extension packages that the new release depends on.
+The DuckDB extension package installs the extensions for each DuckDB version
+in a directory of their own under `duckdb.extension_directory`, so the
+existing configuration loads the new extensions. Restart PostgreSQL, and then
+update the extensions as [Updating the Extensions](#updating-the-extensions)
+describes.
+
+### Upgrading a Bare-Metal Build
+
+Repeat the steps in
+[Building ColdFront from Source on Bare Metal](#building-coldfront-from-source-on-bare-metal)
+with the source of the new release. Step 7 of
+[Preparing pg_duckdb and the DuckDB Extensions](#preparing-pg_duckdb-and-the-duckdb-extensions)
+copies the extensions into the directory for the new DuckDB version. Restart
+PostgreSQL, and then update the extensions as
+[Updating the Extensions](#updating-the-extensions) describes.
+
+### Upgrading a Docker Installation
+
+A Docker installation upgrades by rebuilding the stack from the new release.
+Compose keeps the PostgreSQL database in the `pgdata` volume, so the new
+container starts on the existing database. A stack started from the
+`docker-compose.yml` of ColdFront 1.0.0 has no such volume and keeps its
+database inside the PostgreSQL container, so its first upgrade copies the
+database into the volume before Compose replaces the container.
+
+Run the following steps from the checkout directory, in a shell where
+`PG_MAJOR` is set, and give each `docker compose` command the options, such
+as `--profile local-store`, that started the stack:
+
+1. Stop the PostgreSQL container, and keep its name for the copy in step 4:
+
+    ```bash
+    docker compose stop db
+    OLD_DB=$(docker compose ps --all --quiet db)
+    ```
+
+2. Update the checkout to the new release, and pull the published base image
+   for it, or build the base image again as
+   [Building and Starting the ColdFront Containers](#building-and-starting-the-coldfront-containers)
+   describes:
+
+    ```bash
+    git fetch --tags && git checkout <release-tag>
+    docker pull "ghcr.io/pgedge/coldfront-duckdb-base:pg$PG_MAJOR"
+    ```
+
+3. Build the app image of the new release:
+
+    ```bash
+    docker compose build db
+    ```
+
+4. On a stack started from the `docker-compose.yml` of ColdFront 1.0.0, copy
+   the database into the `pgdata` volume. The command streams the data
+   directory out of the stopped container and unpacks it, with its owner and
+   permissions, in a one-off container of the new image that mounts the
+   volume. Skip this step on a stack that already has the volume:
+
+    ```bash
+    docker cp "$OLD_DB:/var/lib/pgsql/$PG_MAJOR/data" - |
+      docker compose run --rm --no-deps -T --user root --entrypoint tar db \
+        -x -C "/var/lib/pgsql/$PG_MAJOR"
+    ```
+
+5. Start the stack. Compose replaces the PostgreSQL container with one of the
+   new image on the `pgdata` volume. At every start, the container copies the
+   image's DuckDB extensions into the data directory, under the directory for
+   the image's DuckDB version, so the server loads the new builds:
+
+    ```bash
+    docker compose up -d
+    ```
+
+6. Update the extensions as
+   [Updating the Extensions](#updating-the-extensions) describes.
+
+### Updating the Extensions
+
+After PostgreSQL runs the new binaries, update the SQL objects of both
+extensions before applications resume writes. Run the following statements
+in each database that uses ColdFront, and on every node of a distributed
+deployment:
+
+```sql
+ALTER EXTENSION pg_duckdb UPDATE;
+ALTER EXTENSION coldfront UPDATE;
+```
+
+A statement that finds its extension already at the new version changes
+nothing.
 
 ## Understanding ColdFront's DuckDB Stack
 

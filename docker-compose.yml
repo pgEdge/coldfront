@@ -40,6 +40,10 @@ services:
       # Host port is overridable so a local Postgres on 5432 doesn't collide:
       #   COLDFRONT_PG_PORT=55432 docker compose up -d --build
       - "${COLDFRONT_PG_PORT:-5432}:5432"   # psql -h localhost -p $COLDFRONT_PG_PORT -U coldfront -d coldfront
+    volumes:
+      # The database lives in this volume, so a container that an upgrade or a
+      # configuration change recreates keeps it.
+      - pgdata:/var/lib/pgsql/${PG_MAJOR:-18}/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U coldfront"]
       interval: 3s
@@ -102,3 +106,6 @@ services:
       timeout: 5s
       retries: 20
       start_period: 30s
+
+volumes:
+  pgdata:
