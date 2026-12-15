@@ -6907,8 +6907,27 @@ story_pg_restart() {
     if [ "$MESH" = 1 ]; then note "TC-063: skipping in mesh mode (node restart churns Spock)"; return; fi
     local before; before=$(q "$HOST" "SELECT count(*) FROM events WHERE ts >= date_trunc('month',now()) - interval '3 months' AND ts < date_trunc('month',now()) - interval '1 month';")
     assert_gt "TC-063: cold rows present before restart" "0" "$before"
+    # TC-299: a restart keeps the container's writable layer and the secret file
+    # in it, and the boot step writes the file from the row over it.
+    local sname ino boots n _
+    sname=$(q "$HOST" "SELECT name FROM coldfront.storage_secret WHERE NOT vended;")
+    if [ -n "$sname" ]; then
+        ino=$(docker exec "$HOST" sh -c 'stat -c %i "$HOME/.duckdb/stored_secrets/$1.duckdb_secret"' _ "$sname")
+        boots=$(docker logs "$HOST" 2>&1 | grep -F 'coldfront: wrote the DuckDB storage secret' | wc -l)
+    fi
     docker restart "$HOST" >/dev/null
     pg_wait "$HOST" || return
+    if [ -n "$sname" ]; then
+        for _ in $(seq 1 30); do
+            n=$(docker logs "$HOST" 2>&1 | grep -F 'coldfront: wrote the DuckDB storage secret' | wc -l)
+            [ "$n" -gt "$boots" ] && break
+            sleep 1
+        done
+        assert_ne "TC-299: the boot step wrote the DuckDB secret over the file the restart kept" "$ino" \
+            "$(docker exec "$HOST" sh -c 'stat -c %i "$HOME/.duckdb/stored_secrets/$1.duckdb_secret"' _ "$sname")"
+    else
+        note "TC-299: vended creds; no DuckDB secret file to write"
+    fi
     assert_eq "TC-063: both extensions present after restart" "2" \
         "$(q "$HOST" "SELECT count(*) FROM pg_extension WHERE extname IN ('pg_duckdb','coldfront');")"
     assert_eq "TC-063: storage secret row persists after restart" "1" \
