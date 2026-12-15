@@ -2796,7 +2796,7 @@ cold_sql_arg(const char *cold_dml, ColdParamSet *ps, bool for_pg)
     }
 
     initStringInfo(&out);
-    appendStringInfo(&out, "format(%s%s)",
+    appendStringInfo(&out, "pg_catalog.format(%s%s)",
                      quote_literal_cstr(tmpl.data), args.data);
     return out.data;
 }
@@ -3322,7 +3322,7 @@ cf_entry_rows_expr(const char *ctename, List *names, List *types, List *typmods)
         if (typ == NUMERICOID)
             expr = psprintf("nullif(%s, 'NaN')", expr);
         else if (typ == NUMERICARRAYOID)
-            expr = psprintf("array_replace(%s, 'NaN', NULL)", expr);
+            expr = psprintf("pg_catalog.array_replace(%s, 'NaN', NULL)", expr);
         if (cast[0] != '\0')
             expr = psprintf("(%s)%s", expr, cast);
         appendStringInfo(&proj, "%s%s AS c%d", i > 0 ? ", " : "", expr, i + 1);
@@ -3332,7 +3332,7 @@ cf_entry_rows_expr(const char *ctename, List *names, List *types, List *typmods)
                     normalize_casts_for_duckdb(psprintf("::%s", type)) + 2;
         cols[i]   = name;
     }
-    return psprintf("(SELECT coldfront._cold_entry_sql(array_agg(coldfront._canonical_jsonb(cf_r)), "
+    return psprintf("(SELECT coldfront._cold_entry_sql(pg_catalog.array_agg(coldfront._canonical_jsonb(cf_r)), "
                     "%s, %s, %s) FROM (SELECT %s FROM %s AS cf_e(%s)) AS cf_r)",
                     cf_text_array(rtypes, n), cf_text_array(casts, n), cf_text_array(cols, n),
                     proj.data, quote_identifier(ctename), alias.data);
