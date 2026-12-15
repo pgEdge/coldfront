@@ -4054,6 +4054,20 @@ EOSQL
     assert_eq "TC-295: ROLLBACK undid the entry and the cold write together" "1|1" "$(extract RB "$O")"
     assert_eq "TC-295: inside plpgsql" "0|0" "$(extract PL "$O")"
     assert_eq "TC-295: an entry that returns no rows changes no cold row" "3" "$(extract EMPTY "$O")"
+    # A column named like the placeholder that stands for a WITH entry's rows.
+    q "$HOST" "SELECT coldfront.create_iceberg_table('public','tc295_dec','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"coldfront_entry_0\",\"type\":\"text\"},{\"name\":\"v\",\"type\":\"text\"}]'::jsonb);" >/dev/null
+    O=$(qf "$HOST" <<EOSQL
+CREATE TABLE tc295_q (id bigint);
+INSERT INTO tc295_dec (id) VALUES (1);
+INSERT INTO tc295_q VALUES (1);
+WITH gone AS (DELETE FROM tc295_q RETURNING id)
+UPDATE tc295_dec SET coldfront_entry_0 = 'set' WHERE id IN (SELECT id FROM gone);
+SELECT 'TOKEN:' || coldfront_entry_0 FROM tc295_dec WHERE id = 1;
+DROP TABLE tc295_q;
+EOSQL
+)
+    assert_eq "TC-295: a column named like an entry's placeholder is set, not replaced" "set" "$(extract TOKEN "$O")"
+    q "$HOST" "SELECT coldfront.drop_iceberg_table('public','tc295_dec', true);" >/dev/null 2>&1
     q "$HOST" "DELETE FROM events WHERE status LIKE 'tc295%';" >/dev/null 2>&1
 }
 

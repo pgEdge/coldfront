@@ -184,8 +184,10 @@ typedef struct ColdParamSet
 
 /* What stands in a cold write's DuckDB statement for the body of a WITH entry
  * PostgreSQL runs, followed by the entry's place in ColdParamSet.entries;
- * cold_sql_arg puts the entry's rows there. */
-#define CF_ENTRY_TOKEN "coldfront_entry_"
+ * cold_sql_arg puts the entry's rows there. The leading \001 keeps any
+ * identifier from spelling it: deparsed SQL has that byte only inside a
+ * literal or a quoted identifier, which cold_sql_arg skips. */
+#define CF_ENTRY_TOKEN "\001coldfront_entry_"
 
 static bool
 collect_params_walker(Node *node, void *ctx)
