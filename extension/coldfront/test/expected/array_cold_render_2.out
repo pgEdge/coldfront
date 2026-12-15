@@ -81,7 +81,7 @@ ERROR:  coldfront: a bound parameter holds an array of 1 dimension(s) starting a
 CONTEXT:  PL/pgSQL function _cold_list(anyarray,text) line 4 at RAISE
 SQL function "_render_cold_param" statement 1
 -- The archiver stages a partition with CREATE TABLE ... USING duckdb AS SELECT,
--- and pg_duckdb (c04e6a2) loses a numeric array's precision there and refuses
+-- and pg_duckdb (v1.2.3) loses a numeric array's precision there and refuses
 -- the column, so the archiver exports a numeric array as text[]
 -- (view.Column.ExportCast). When the first statement below creates its table,
 -- that cast can go.

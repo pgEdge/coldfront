@@ -1,4 +1,4 @@
--- A crafted EXTRACT field name is refused, not run. pg_duckdb c04e6a2 turns
+-- A crafted EXTRACT field name is refused, not run. pg_duckdb v1.2.3 turns
 -- the query it runs on DuckDB into SQL text with its vendored ruleutils copies,
 -- and PostgreSQL's parser accepts any string as the field of
 -- EXTRACT(field FROM x), so an unquoted field would be spliced into the DuckDB

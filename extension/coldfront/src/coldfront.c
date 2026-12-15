@@ -1548,7 +1548,7 @@ cf_json_operator(Oid funcid, Oid opno, List *args, Oid restype, bool defer)
 /*
  * DuckDB compares two JSON values as text. A stored document reaches it in the
  * text PostgreSQL renders a jsonb in: a cold write stores that text, and pg_duckdb
- * (c04e6a2) reads a PostgreSQL table's jsonb through JsonbToCString. A constant or
+ * (v1.2.3) reads a PostgreSQL table's jsonb through JsonbToCString. A constant or
  * a parameter reaches it in the same rendering, through jsonb's output function.
  * A value DuckDB computes (-> or #> of a document, a built object) is in its own
  * compact rendering, with a decimal read as a double, so it never matches the
@@ -2495,7 +2495,7 @@ find_dml_prefix(const char *orig_sql, const char *search_unqual,
 /* A GUC nest level under ISO dates, PostgreSQL's verbose intervals and floats
  * at full precision, so text rendered inside it reads as the same value in
  * DuckDB and in another session whatever this session's DateStyle,
- * IntervalStyle and extra_float_digits. DuckDB v1.5.4 reads the verbose style
+ * IntervalStyle and extra_float_digits. DuckDB v2.0.1 reads the verbose style
  * whatever the signs of an interval's fields, and refuses the '+' the postgres
  * style puts before a positive field that follows a negative one (pg_regress
  * cold_render_canonical). The caller closes the level with
@@ -3098,12 +3098,12 @@ cf_refuse_wide_numeric_array(int digits)
  * A constant of a cold write whose PostgreSQL text DuckDB does not read, in a
  * form DuckDB reads.
  *
- * PostgreSQL spells a bytea constant '\x0102ff', which DuckDB v1.5.4 reads as
+ * PostgreSQL spells a bytea constant '\x0102ff', which DuckDB v2.0.1 reads as
  * the byte 01 and the characters 02ff. The constant goes as text with every
  * byte escaped, '\x01\x02\xFF', cast to bytea.
  *
  * PostgreSQL spells a numeric constant with no typmod '-1.23456'::numeric when
- * it is negative or has no decimal point, and DuckDB v1.5.4 reads numeric with
+ * it is negative or has no decimal point, and DuckDB v2.0.1 reads numeric with
  * no typmod as DECIMAL(18,3): it rounds the value to three places, and refuses
  * one of 16 digits or more before the point. The constant takes the narrowest
  * typmod that holds its digits, numeric(P,S), with no digit counted for a 0
@@ -3117,8 +3117,7 @@ cf_refuse_wide_numeric_array(int digits)
  * PostgreSQL spells an array constant {1,2,3}, and DuckDB's cast from text to a
  * list takes [1,2,3]. A real[] constant, the type a vector column's view
  * exposes, goes as its text between brackets, cast back to real[]: one literal a
- * vector. DuckDB v1.5.4 takes 1.4 s to read 1,000 vectors of 1,024 elements
- * written that way and 11.7 s to read them as ARRAY[...] constructors.
+ * vector, where an ARRAY[...] constructor would be one constant an element.
  *
  * No other array's text is exact between brackets, because PostgreSQL leaves a
  * ] inside an element unquoted. Any other array becomes the ARRAY[...] of its
@@ -4755,18 +4754,19 @@ ensure_pg_attached_via_spi(void)
 
 /*
  * Refuse a RETURNING clause on any write that touches the cold tier. duckdb-iceberg
- * 5edc45f0 (the pinned build) refuses RETURNING on every Iceberg write: a
+ * f979b5b2 (the pinned build) refuses RETURNING on every Iceberg write: a
  * BinderException "RETURNING clause not yet supported for ..." from
  * src/execution/operator/iceberg_insert.cpp, iceberg_update.cpp and
- * iceberg_delete.cpp, and a NotImplementedException from
- * merge_into/iceberg_merge_into.cpp; and pg_duckdb's row-returning entry
- * point (duckdb.query) runs a SELECT alone. Without this refusal a dual write
- * would return its hot rows alone, a cold write a void internal row, a tiered
- * INSERT nothing. Hot-only DML keeps RETURNING (plain PostgreSQL DML); the
- * cold, dual, tiered-INSERT and cross-tier-move paths call this, so the
- * emitters behind them deparse a statement without RETURNING. The journey
- * check "duckdb-iceberg refuses RETURNING on an Iceberg write" sends such a
- * write to DuckDB directly and fails once the pin accepts it.
+ * iceberg_delete.cpp, and for a MERGE a NotImplementedException from DuckDB
+ * v2.0.1's Catalog::PlanMergeInto, which duckdb-iceberg's PlanMergeInto calls;
+ * and pg_duckdb's row-returning entry point (duckdb.query) runs a SELECT alone.
+ * Without this refusal a dual write would return its hot rows alone, a cold
+ * write a void internal row, a tiered INSERT nothing. Hot-only DML keeps
+ * RETURNING (plain PostgreSQL DML); the cold, dual, tiered-INSERT and
+ * cross-tier-move paths call this, so the emitters behind them deparse a
+ * statement without RETURNING. The journey check "duckdb-iceberg refuses
+ * RETURNING on an Iceberg write" sends such a write to DuckDB directly and
+ * fails once the pin accepts it.
  */
 static void
 reject_cold_returning(Query *query, const char *vname)
@@ -7893,7 +7893,7 @@ register_gucs(void)
  * of a table function (generate_series), so such a prepared tiered read fails to
  * plan, and a json operator the read rewrite kept for a parameter's value
  * (cf_json_operator) cannot reach DuckDB until it is rewritten. A jsonb parameter
- * cannot reach it at all: pg_duckdb (c04e6a2) has no DuckDB value for one and
+ * cannot reach it at all: pg_duckdb (v1.2.3) has no DuckDB value for one and
  * fails with "Could not convert Postgres parameter". The values are known here:
  * the plan cache hands the planner bound_params for every custom plan, and a
  * custom plan serves exactly that execution, so when a parameter is a jsonb or

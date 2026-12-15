@@ -1,7 +1,8 @@
 # pg_duckdb-extract-field-quoting.patch
 #
-# Applies to: pg_duckdb @ c04e6a2d (DuckDB 1.5.4), the vendored ruleutils copies
-# src/vendor/pg_ruleutils_14.c to pg_ruleutils_18.c.
+# Applies to: pg_duckdb v1.2.3 (b4ef0b46, DuckDB v2.0.1), the vendored ruleutils
+# copies src/vendor/pg_ruleutils_14.c to pg_ruleutils_18.c. Its
+# pg_ruleutils_19.c quotes the field.
 #
 # Problem: pg_duckdb turns the query it runs on DuckDB into SQL text with its
 # vendored copies of PostgreSQL's ruleutils.c, whose EXTRACT(field FROM x) form

@@ -89,7 +89,7 @@ RESET DateStyle;
 RESET IntervalStyle;
 RESET extra_float_digits;
 
--- The interval shape is the one DuckDB 1.5.4 reads. When its INTERVAL cast
+-- The interval shape is the one DuckDB 2.0.1 reads. When its INTERVAL cast
 -- takes an ISO 8601 duration, this stops failing and the shape can become
 -- ISO 8601.
 SELECT duckdb.raw_query('SELECT ''PT2H''::INTERVAL');

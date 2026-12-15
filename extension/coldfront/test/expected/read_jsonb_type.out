@@ -17,8 +17,8 @@ CREATE EXTENSION IF NOT EXISTS coldfront;
 SET TIME ZONE 'UTC';
 SET coldfront.warehouse = '';
 SET coldfront.lakekeeper_endpoint = '';
--- Without coldfront's alias, pg_duckdb (c04e6a2) hands a jsonb cast to DuckDB
--- (v1.5.4) under a name DuckDB has no type for. This session has read no
+-- Without coldfront's alias, pg_duckdb (v1.2.3) hands a jsonb cast to DuckDB
+-- (v2.0.1) under a name DuckDB has no type for. This session has read no
 -- registered view yet, so the alias is absent. The read fails for as long as
 -- coldfront._ensure_jsonb_alias is needed.
 SELECT r['j']::jsonb AS j FROM duckdb.query($$ SELECT '{"a": 1}'::JSON AS j $$) r;
@@ -541,7 +541,7 @@ SELECT name, generic_plans, custom_plans FROM pg_prepared_statements WHERE name 
 
 DEALLOCATE by_doc;
 DEALLOCATE by_doc_heap;
--- pg_duckdb (c04e6a2) alone cannot take a jsonb parameter, which is why coldfront
+-- pg_duckdb (v1.2.3) alone cannot take a jsonb parameter, which is why coldfront
 -- folds one into the read (param_needs_value_walker) and plans each execution
 -- from its value. The statement fails for as long as that is needed.
 SET duckdb.force_execution = true;

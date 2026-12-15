@@ -115,7 +115,7 @@ SELECT coldfront._iceberg_storage_type('integer array');
 SELECT coldfront._iceberg_storage_type('jsonb[]', 'docs');
 SELECT coldfront._iceberg_storage_type('inet[]', 'ips');
 
--- timestamptz[] is refused because pg_duckdb (c04e6a2) cannot read the column,
+-- timestamptz[] is refused because pg_duckdb (v1.2.3) cannot read the column,
 -- and every read of a tiered view after its first archive is a pg_duckdb scan of
 -- the hot table. The probe has a tiered view's shape: the DuckDB read in its
 -- second branch makes pg_duckdb plan the whole query, hot table included. When
