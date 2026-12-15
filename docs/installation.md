@@ -574,7 +574,7 @@ ColdFront applies the following patches to duckdb-iceberg:
 
 | Patch | What it does |
 |---|---|
-| `iceberg-bakery-aware-commit-refresh-v20` | Reloads each table a transaction appends to from the catalog, with its manifest list, before the first commit attempt rather than after a conflict, so concurrent cold writers that the bakery serializes never get a Lakekeeper 409 (the no-409 guarantee). |
+| `iceberg-bakery-aware-commit-refresh-v20` | Reloads each table a transaction appends to or deletes from, with its manifest list, from the catalog before the first commit attempt rather than after a conflict, so concurrent cold writers that the bakery serializes never get a Lakekeeper 409 (the no-409 guarantee). A `MERGE`, an `UPDATE`, or a column change keeps the table version it read, so a commit by a writer outside the bakery in the meantime makes it fail with a 409, as without the patch. |
 | `iceberg-manifest-list-format-version-v20` | Adds the spec-optional `format-version` key to the manifest-list metadata so strict Apache readers parse the entries as v2. |
 | `iceberg-data-file-format-v20` | Upper-cases the data-file format in the manifest to match the spec enum strict readers check case-sensitively. |
 

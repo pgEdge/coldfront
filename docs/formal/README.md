@@ -383,7 +383,17 @@ faithfully because they affect protocol correctness:
   async ordering only when the build marker `coldfront.iceberg_bakery_patch` is
   also on. With the flag alone, the writer takes the stock ordering and logs
   the downgrade once per session, so the `Bakery_race.cfg` combination runs
-  only where the marker is set on a stock binary.
+  only where the marker is set on a stock binary. The patch re-stamps only a
+  transaction whose changes a retry may re-apply, appends and deletes
+  (duckdb-iceberg's `SupportsAppendRetry`), so a `MERGE`, an `UPDATE` and a
+  column change, which take the stock ordering, keep the head they read: a
+  writer outside the bakery that commits after their scan makes their commit
+  fail with a 409, as without the patch, rather than lose its change. One
+  transaction falls outside the model: an `INSERT` staged with the async
+  ordering, followed in the same transaction by a `MERGE`, an `UPDATE` or a
+  column change on the same table. It is not re-stamped, so a peer commit
+  between its stage and its claim gives the 409 of `Bakery_race.cfg`, and the
+  transaction fails and rolls back.
 - The bakery's min-ticket spin in
   [_claim_iceberg_lock](https://github.com/pgEdge/ColdFront/blob/main/extension/coldfront/coldfront--1.0.sql).
 - The ticket. A ticket from `snowflake.nextval()` is the node's wall clock. A

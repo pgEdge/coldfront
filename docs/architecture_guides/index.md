@@ -387,7 +387,7 @@ The following table shows the two orderings:
 | Ordering | Applies to | Behavior |
 |---|---|---|
 | stock (default) | every write on stock upstream duckdb-iceberg; a `DELETE`, `UPDATE` or `MERGE` (the cross-tier move and `vector_train`'s assignment included) on every build | The writer takes the serializer first, *then* uploads parquet and commits inside it. On an unpatched binary this is what keeps a second writer from capturing a stale parent. A write that references rows the table holds needs it on every build: its position deletes name data files by path, and a compaction or another such write committing between its scan and its commit would rewrite or remove those files, after which the deletes apply to nothing and the rows come back. |
-| async (both GUCs `on`) | appends (`INSERT`, `COPY`, the archiver's exports, the tiered `INSERT`'s cold sink) on the patched build (`iceberg-bakery-aware-commit-refresh-v15.patch`) | The statement uploads its parquet and queues the claim; the extension's transaction callback takes it at PRE_COMMIT, just before pg_duckdb's own PRE_COMMIT callback commits the Iceberg transaction, and releases it at COMMIT. Uploads overlap on one node and across nodes, an open transaction blocks no other writer, and only the short commit POST is serialized. A new data file conflicts with nothing committed in between. An append to a clustered table is checked at commit against the live centroid generation and fails with `serialization_failure` if a retrain replaced it (see [Vector Storage Architecture](../architecture_vectors.md)). |
+| async (both GUCs `on`) | appends (`INSERT`, `COPY`, the archiver's exports, the tiered `INSERT`'s cold sink) on the patched build (`iceberg-bakery-aware-commit-refresh-v20.patch`) | The statement uploads its parquet and queues the claim; the extension's transaction callback takes it at PRE_COMMIT, just before pg_duckdb's own PRE_COMMIT callback commits the Iceberg transaction, and releases it at COMMIT. Uploads overlap on one node and across nodes, an open transaction blocks no other writer, and only the short commit POST is serialized. A new data file conflicts with nothing committed in between. An append to a clustered table is checked at commit against the live centroid generation and fails with `serialization_failure` if a retrain replaced it (see [Vector Storage Architecture](../architecture_vectors.md)). |
 
 For every write but a clustered table's append, the code path and the
 application-visible behavior are identical, so the GUCs are a performance knob;
@@ -773,8 +773,9 @@ length, so it inflates the serialized critical section (compaction only partly
 offsets it).
 
 As the workaround in use today, the `iceberg-bakery-aware-commit-refresh` patch
-re-reads the manifest list from the freshly-loaded catalog head inside the
-ticket (`RefreshExistingManifestList`). The re-read is correct - it folds in
+reloads an appending transaction's table from the catalog inside the ticket
+(`IcebergTransaction::RefreshRetryTables`) and re-reads the manifest list of
+that head. The re-read is correct - it folds in
 any peer manifests committed since this writer staged its parquet - but it pays
 the full re-scan of the manifest list under the lock.
 

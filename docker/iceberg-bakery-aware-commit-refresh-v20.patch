@@ -24,10 +24,16 @@
 # then asserts the live head and keeps every manifest a peer committed, so it
 # cannot conflict while the claim is held.
 #
-# A table this transaction creates (has_assert_create) is not in the catalog
-# yet and is skipped, as is a table that adds no snapshot. The emitted
-# sequence (claim, refresh, commit POST, release) is the RestampPatch step of
-# docs/formal/Bakery.tla.
+# The refresh covers only a table whose changes a retry may re-apply
+# (IcebergTransactionData::SupportsAppendRetry: appends and deletes, and
+# StageSingleTableCommit checks a delete against the refreshed head). A MERGE,
+# an UPDATE, a schema change and a table this transaction creates
+# (has_assert_create) keep the head they read: a refresh would let a MERGE or
+# an UPDATE commit over a writer outside the claim, and RefreshFromCatalog
+# would discard the transaction's own new schema. ColdFront takes the claim
+# before it runs any of those, so no ColdFront writer moves the head under
+# them. The emitted sequence for an append (claim, refresh, commit POST,
+# release) is the RestampPatch step of docs/formal/Bakery.tla.
 #
 # With iceberg_use_metadata_log off, which ColdFront sets,
 # IcebergTable::Copy accepts the latest metadata and never rewinds a table to
@@ -35,26 +41,29 @@
 # never-written table needs nothing more.
 #
 diff --git a/src/catalog/rest/transaction/iceberg_transaction.cpp b/src/catalog/rest/transaction/iceberg_transaction.cpp
-index 2030b890..e4fb4030 100644
+index 2030b8909..722ce6a5d 100644
 --- a/src/catalog/rest/transaction/iceberg_transaction.cpp
 +++ b/src/catalog/rest/transaction/iceberg_transaction.cpp
-@@ -575,6 +575,26 @@ void IcebergTransaction::DoTableUpdates(IcebergTransactionAlterUpdate &alter_upd
+@@ -575,6 +575,29 @@ void IcebergTransaction::DoTableUpdates(IcebergTransactionAlterUpdate &alter_upd
  	if (!alter_update.HasUpdates()) {
  		return;
  	}
 +	//! ColdFront bakery-aware commit refresh. ColdFront stages an append before it
 +	//! takes the table's claim and holds the claim from here until COMMIT, so no
 +	//! other ColdFront writer can move the table's head until this commit is done.
-+	//! Bring each table that adds a snapshot to the head the catalog has now, as a
-+	//! retry after a 409 does, and drop the manifest list cached from the head the
-+	//! write was staged against, so staging reads the live one. The first attempt
-+	//! then asserts the live head and keeps every manifest a peer committed.
-+	//! A table this transaction creates is not in the catalog yet and is skipped.
++	//! Bring each table that a retry after a 409 may re-apply to the head the
++	//! catalog has now, as that retry does, and drop the manifest list cached from
++	//! the head the write was staged against, so staging reads the live one. The
++	//! first attempt then asserts the live head and keeps every manifest a peer
++	//! committed. SupportsAppendRetry admits only appends and deletes, and
++	//! StageSingleTableCommit checks a delete against the refreshed head. A MERGE,
++	//! an UPDATE, a schema change and a table this transaction creates keep the
++	//! head they read, so a commit made since by a writer outside the claim fails
++	//! with 409.
 +	unordered_set<string> refresh_tables;
 +	for (auto &entry : alter_update.updated_tables) {
 +		auto &table_info = entry.second.get();
-+		if (table_info.HasTransactionUpdates() && !table_info.transaction_data->has_assert_create &&
-+		    !table_info.transaction_data->alters.empty()) {
++		if (table_info.HasTransactionUpdates() && table_info.transaction_data->SupportsAppendRetry()) {
 +			refresh_tables.insert(entry.first);
 +		}
 +	}

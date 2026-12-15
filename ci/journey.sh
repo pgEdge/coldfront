@@ -387,11 +387,10 @@ story_decoupled_alter() {
     q "$HOST" "INSERT INTO public.tcalt VALUES (1, 2, 1.25, '{\"a\": 1}', 1.5, '2026-01-02');" >/dev/null
     q "$HOST" "CREATE ROLE tcalt_reader; GRANT SELECT, INSERT ON public.tcalt TO tcalt_reader;" >/dev/null
     owner=$(q "$HOST" "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'public.tcalt'::regclass;")
-    # TC-252: ADD COLUMN.
-    assert_contains "TC-252: ADD COLUMN runs on a decoupled table" "ALTER TABLE" \
-        "$(q_may "$HOST" "ALTER TABLE public.tcalt ADD COLUMN note text;")"
+    # TC-252: ADD COLUMN, with an INSERT that fills it in the same transaction.
+    assert_contains "TC-252: ADD COLUMN and an INSERT that fills it commit in one transaction" "COMMIT" \
+        "$(q_may "$HOST" "BEGIN; ALTER TABLE public.tcalt ADD COLUMN note text; INSERT INTO public.tcalt (id, note) VALUES (2, 'hello'); COMMIT;")"
     assert_contains "TC-252: the Iceberg table has the column" "note VARCHAR" "$(q "$HOST" "$desc" | tail -1)"
-    q "$HOST" "INSERT INTO public.tcalt (id, note) VALUES (2, 'hello');" >/dev/null
     assert_eq "TC-252: the view reads it, NULL in the rows written before it" "$(printf '1|\n2|hello')" \
         "$(q "$HOST" "SELECT id, note FROM public.tcalt ORDER BY id;")"
     # TC-253: RENAME COLUMN.
@@ -457,6 +456,47 @@ story_decoupled_alter() {
     assert_err "TC-257: a read-only table refuses a column change" "is adopted read-only" \
         "$(q_may "$HOST" "ALTER TABLE public.tcalt_ro ADD COLUMN note text;")"
     assert_eq "TC-257: the refusals changed neither side" "$before" "$(q "$HOST" "$view")|$(q "$HOST" "$desc" | tail -1)"
+}
+
+# ───────────────────────────────────────────────────────────────────────────
+# Story: TC-297, a cold MERGE or UPDATE whose table a writer outside the claim
+# changed after the statement read it. Another engine on a writable adopted
+# table, or a raw DuckDB write, commits without ColdFront's claim, so the claim
+# does not hold the table still. The statement's COMMIT then fails with
+# Lakekeeper's conflict, as stock duckdb-iceberg's does, rather than insert a
+# row the other writer added or bring back a row it deleted. The other writer
+# commits from a second session, which COPY TO PROGRAM runs inside the
+# statement's transaction.
+# ───────────────────────────────────────────────────────────────────────────
+story_outside_writer() {
+    step "TC-297: a cold MERGE or UPDATE fails at COMMIT when a writer outside the claim committed to its table"
+    local O
+    _tcfw_cleanup() { q "$HOST" "SELECT coldfront.drop_iceberg_table('public','tcfw', true);" >/dev/null 2>&1; }
+    trap _tcfw_cleanup RETURN
+    q "$HOST" "SELECT coldfront.create_iceberg_table('public','tcfw','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"v\",\"type\":\"text\"}]'::jsonb);" >/dev/null
+    q "$HOST" "INSERT INTO public.tcfw VALUES (1, 'a');" >/dev/null
+    O=$(qf "$HOST" <<'EOSQL' 2>&1
+BEGIN;
+UPDATE public.tcfw SET v = 'coldfront' WHERE id = 1;
+COPY (SELECT 1) TO PROGRAM $p$psql -X -q -U coldfront -d coldfront -c "SELECT coldfront.ensure_attached()" -c "SELECT duckdb.raw_query('DELETE FROM ice.public.tcfw WHERE id = 1')"$p$;
+COMMIT;
+SELECT 'UPDATED:' || count(*) FROM public.tcfw WHERE id = 1;
+EOSQL
+)
+    assert_contains "TC-297: the UPDATE fails with Lakekeeper's conflict" "CatalogCommitConflicts" "$O"
+    assert_eq "TC-297: and the row the other writer deleted stays deleted" "0" "$(extract UPDATED "$O")"
+    # PostgreSQL 17 and later allow MERGE into a view.
+    [ "$(q "$HOST" "SHOW server_version_num;")" -ge 170000 ] || return
+    O=$(qf "$HOST" <<'EOSQL' 2>&1
+BEGIN;
+MERGE INTO public.tcfw t USING (VALUES (7, 'coldfront')) s(id, v) ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v);
+COPY (SELECT 1) TO PROGRAM $p$psql -X -q -U coldfront -d coldfront -c "SELECT coldfront.ensure_attached()" -c "SELECT duckdb.raw_query('INSERT INTO ice.public.tcfw VALUES (7, ''other'')')"$p$;
+COMMIT;
+SELECT 'MERGED:' || string_agg(v, ',' ORDER BY v) FROM public.tcfw WHERE id = 7;
+EOSQL
+)
+    assert_contains "TC-297: the MERGE fails with Lakekeeper's conflict" "CatalogCommitConflicts" "$O"
+    assert_eq "TC-297: and the table holds the other writer's row alone" "other" "$(extract MERGED "$O")"
 }
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -9202,6 +9242,7 @@ else
     story_provision_decoupled
     story_decoupled_crud
     story_decoupled_alter       # TC-252..TC-257: ALTER TABLE on a decoupled table, both sides
+    story_outside_writer        # TC-297: a cold MERGE or UPDATE fails when a writer outside the claim committed
     story_decoupled_plpgsql
     story_decoupled_concurrency
     story_decoupled_ryw
