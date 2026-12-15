@@ -98,16 +98,38 @@ ALTER TABLE public.events DROP COLUMN quantity;
 
 A column takes the same type map as at creation. A type change is limited to
 the widening Iceberg accepts: `integer` to `bigint`, `real` to
-`double precision`, `date` to `timestamp`, and a wider `numeric` precision. An
-added column takes a name and a type only: a default, a constraint, a
-collation, or a storage or compression option is refused, as is a `USING` or
-`COLLATE` clause on a type change, and a column change shares an
-`ALTER TABLE` only with other column changes. A vector column is neither
-added nor changed, no column changes to `jsonb`, a table adopted read-only
-refuses every column change, an adopted table refuses a `jsonb` column, and an
-object built on the view, such as another view, makes a column change fail.
-In a mesh, the change runs on one node: the Iceberg table is shared, and the
-rebuilt view and registry row replicate.
+`double precision`, and a wider `numeric` precision. An added column takes a
+name and a type only: a default, a constraint, a collation, or a storage or
+compression option is refused, as is a `USING` or `COLLATE` clause on a type
+change, and a column change shares an `ALTER TABLE` only with other column
+changes. A vector column is neither added nor changed, no column changes to
+`jsonb`, a table adopted read-only refuses every column change, an adopted
+table refuses a `jsonb` column, and an object built on the view, such as
+another view, makes a column change fail. In a mesh, the change runs on one
+node: the Iceberg table is shared, and the rebuilt view and registry row
+replicate.
+
+### Changing a Date Column to a Timestamp
+
+ColdFront creates its Iceberg tables in format version 2, which has no
+promotion from `date` to `timestamp`, so an `ALTER COLUMN ... TYPE timestamp`
+on a `date` column fails. A replacement column achieves the same change. The
+following statements replace the `date` column `due` of a table `public.orders`
+with a `timestamp` column of the same name:
+
+```sql
+ALTER TABLE public.orders ADD COLUMN due_new timestamp;
+UPDATE public.orders SET due_new = due;
+ALTER TABLE public.orders DROP COLUMN due;
+ALTER TABLE public.orders RENAME COLUMN due_new TO due;
+```
+
+Run each statement in its own transaction, outside a `BEGIN` block, because a
+transaction that changes both the columns and the rows of the table fails at
+`COMMIT`. Stop writes to the table while the statements run, because a row
+written after the `UPDATE` keeps its date only in the column that `DROP COLUMN`
+removes. The `UPDATE` rewrites every row of the table, and the new column comes
+last in the view and in the Iceberg table.
 
 ## Adopting a Table That Already Exists in the Catalog
 
