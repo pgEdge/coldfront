@@ -4055,7 +4055,8 @@ EOSQL
     assert_eq "TC-295: inside plpgsql" "0|0" "$(extract PL "$O")"
     assert_eq "TC-295: an entry that returns no rows changes no cold row" "3" "$(extract EMPTY "$O")"
     # The entries' shapes: a column named like the placeholder for an entry's
-    # rows, and a nested entry named like a top-level one.
+    # rows, a nested entry named like a top-level one, and an unused outer
+    # entry beside a nested write's own entry of the same name.
     q "$HOST" "SELECT coldfront.create_iceberg_table('public','tc295_dec','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"coldfront_entry_0\",\"type\":\"text\"},{\"name\":\"v\",\"type\":\"text\"}]'::jsonb);" >/dev/null
     O=$(qf "$HOST" <<EOSQL
 CREATE TABLE tc295_q (id bigint);
@@ -4068,11 +4069,16 @@ INSERT INTO tc295_q VALUES (2);
 WITH prep AS (WITH gone AS (SELECT 1000 AS id) SELECT id FROM gone), gone AS (DELETE FROM tc295_q RETURNING id)
 INSERT INTO tc295_dec (id, v) SELECT id, 'nested_name' FROM gone UNION ALL SELECT id, 'nested_name' FROM prep;
 SELECT 'NESTEDNAME:' || string_agg(id::text, ',' ORDER BY id) FROM tc295_dec WHERE v = 'nested_name';
+WITH src AS (SELECT 1/0 AS id),
+     w AS (INSERT INTO tc295_dec (id, v) WITH src AS (SELECT 3 AS id) SELECT (SELECT id FROM src), 'scope' FROM src)
+SELECT 1;
+SELECT 'SCOPE:' || string_agg(id::text, ',') FROM tc295_dec WHERE v = 'scope';
 DROP TABLE tc295_q;
 EOSQL
 )
     assert_eq "TC-295: a column named like an entry's placeholder is set, not replaced" "set" "$(extract TOKEN "$O")"
     assert_eq "TC-295: a nested entry named like a top-level one keeps its body" "2,1000" "$(extract NESTEDNAME "$O")"
+    assert_eq "TC-295: an outer entry the nested write does not read is not run" "3" "$(extract SCOPE "$O")"
     q "$HOST" "SELECT coldfront.drop_iceberg_table('public','tc295_dec', true);" >/dev/null 2>&1
     q "$HOST" "DELETE FROM events WHERE status LIKE 'tc295%';" >/dev/null 2>&1
 }

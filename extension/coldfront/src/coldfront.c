@@ -3420,6 +3420,57 @@ cf_entry_body(const char *sql, const char *end, const char *qname)
     return NULL;    /* unreachable */
 }
 
+/* The names of the WITH entries outside the query a walk starts in that it
+ * reads: a reference whose ctelevelsup reaches past the query levels the walk
+ * has gone down (depth). */
+typedef struct OuterCteRefs
+{
+    List *names;
+    int   depth;
+} OuterCteRefs;
+
+static bool
+outer_cte_names_walker(Node *node, void *ctx)
+{
+    OuterCteRefs *refs = (OuterCteRefs *) ctx;
+
+    if (node == NULL)
+        return false;
+    if (IsA(node, RangeTblEntry))
+    {
+        RangeTblEntry *rte = (RangeTblEntry *) node;
+
+        if (rte->rtekind == RTE_CTE && (int) rte->ctelevelsup > refs->depth &&
+            !list_member(refs->names, makeString(rte->ctename)))
+            refs->names = lappend(refs->names, makeString(rte->ctename));
+        return false;
+    }
+    if (IsA(node, Query))
+    {
+        bool found;
+
+        refs->depth++;
+        found = query_tree_walker((Query *) node, outer_cte_names_walker, ctx,
+                                  QTW_EXAMINE_RTES_BEFORE);
+        refs->depth--;
+        return found;
+    }
+    return expression_tree_walker(node, outer_cte_names_walker, ctx);
+}
+
+/* The names of the WITH entries outside query q that q reads. With own, q's
+ * own entries count as outside and their bodies are not walked: the entries
+ * that the statement q heads reads. */
+static List *
+cf_cte_refs(Query *q, bool own)
+{
+    OuterCteRefs refs = {NIL, own ? -1 : 0};
+
+    query_tree_walker(q, outer_cte_names_walker, &refs,
+                      QTW_EXAMINE_RTES_BEFORE | (own ? QTW_IGNORE_CTE_SUBQUERIES : 0));
+    return refs.names;
+}
+
 /*
  * In the deparsed statement's leading WITH clause (dr), put a token
  * (cf_entry_token) in place of the body of each entry that modifies data: the
@@ -3461,27 +3512,6 @@ cf_entry_tokens(DeparseResult *dr, List *ctes, ColdParamSet *ps)
     return true;
 }
 
-/* Collect the names of the WITH entries outside a nested write that it reads. */
-static bool
-outer_cte_names_walker(Node *node, void *ctx)
-{
-    if (node == NULL)
-        return false;
-    if (IsA(node, RangeTblEntry))
-    {
-        RangeTblEntry *rte = (RangeTblEntry *) node;
-
-        if (rte->rtekind == RTE_CTE && rte->ctelevelsup > 0 &&
-            !list_member(*(List **) ctx, makeString(rte->ctename)))
-            *(List **) ctx = lappend(*(List **) ctx, makeString(rte->ctename));
-        return false;
-    }
-    if (IsA(node, Query))
-        return query_tree_walker((Query *) node, outer_cte_names_walker, ctx,
-                                 QTW_EXAMINE_RTES_BEFORE);
-    return expression_tree_walker(node, outer_cte_names_walker, ctx);
-}
-
 /*
  * The WITH clause that opens a nested write's DuckDB statement: each entry of
  * the statement around it (ps->outer_ctes) that the write reads, its body the
@@ -3491,11 +3521,10 @@ outer_cte_names_walker(Node *node, void *ctx)
 static char *
 cf_outer_entries(Query *inner, ColdParamSet *ps, bool *modifies)
 {
-    List          *read = NIL;
+    List          *read = cf_cte_refs(inner, false);
     ListCell      *lc;
     StringInfoData buf;
 
-    query_tree_walker(inner, outer_cte_names_walker, &read, QTW_EXAMINE_RTES_BEFORE);
     initStringInfo(&buf);
     foreach(lc, ps->outer_ctes)
     {
