@@ -1699,15 +1699,17 @@ cf_jsonb_rendered(Node *e, List *qs, bool sorted)
                     return false;
             return true;
         case RTE_CTE:
-            /* The CTE is in the WITH list of the query ctelevelsup levels up. */
-            at = list_copy_tail(at, rte->ctelevelsup);
-            foreach(lc, sorted && at != NIL ? ((Query *) linitial(at))->cteList : NIL)
-                if (strcmp(lfirst_node(CommonTableExpr, lc)->ctename, rte->ctename) == 0)  /* nosemgrep */
-                    sub = (Query *) lfirst_node(CommonTableExpr, lc)->ctequery;
-            /* FALLTHROUGH */
         case RTE_SUBQUERY:
             if (rte->rtekind == RTE_SUBQUERY)
                 sub = rte->subquery;
+            else
+            {
+                /* The CTE is in the WITH list of the query ctelevelsup levels up. */
+                at = list_copy_tail(at, rte->ctelevelsup);
+                foreach(lc, sorted && at != NIL ? ((Query *) linitial(at))->cteList : NIL)
+                    if (strcmp(lfirst_node(CommonTableExpr, lc)->ctename, rte->ctename) == 0)  /* nosemgrep */
+                        sub = (Query *) lfirst_node(CommonTableExpr, lc)->ctequery;
+            }
             if (sub == NULL || sub->commandType != CMD_SELECT || sub->setOperations != NULL ||
                 (t = get_tle_by_resno(sub->targetList, v->varattno)) == NULL)
                 return false;
