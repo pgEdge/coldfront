@@ -126,7 +126,7 @@ tier, so the application sees one relation:
                     on one relation: "events"
                                 │
    ┌────────────────────────────▼─────────────────────────────┐
-   │                 PostgreSQL 16 / 17 / 18                  │
+   │               PostgreSQL 16 / 17 / 18 / 19               │
    │                                                          │
    │  events view: reads return hot + cold rows               │
    │  coldfront extension: routes writes by tier.             │
@@ -184,7 +184,7 @@ To review a list of available settings, see:
 
 ## Installing and Configuring ColdFront
 
-ColdFront runs on PostgreSQL 16, 17, and 18. A single node needs only stock
+ColdFront runs on PostgreSQL 16, 17, 18, and 19. A single node needs only stock
 PostgreSQL. Distributed mode needs pgEdge's PostgreSQL build with Spock, which
 the Docker image is based on. You can install ColdFront from pgEdge packages or
 build it from source in a Docker container or on bare metal.
@@ -278,13 +278,13 @@ When the extensions are created, continue with
 ### Installing and Configuring ColdFront on Bare Metal
 
 Before building ColdFront on bare metal, install the pg_duckdb PostgreSQL
-extension (built on DuckDB 1.5.4, with ColdFront's pg_duckdb and DuckDB patches
-applied) and a patched duckdb-iceberg DuckDB extension. For the prerequisites,
+extension (1.2.3, built on DuckDB 2.0.1, with ColdFront's pg_duckdb patch
+applied) and the patched duckdb-iceberg and duckdb-postgres DuckDB extensions. For the prerequisites,
 see
 [Building ColdFront from Source on Bare Metal](docs/installation.md#building-coldfront-from-source-on-bare-metal);
 for the patches, see
 [Understanding ColdFront's DuckDB Stack](docs/installation.md#understanding-coldfronts-duckdb-stack).
-You also need a running PostgreSQL 16, 17, or 18 server, `pg_config`, the
+You also need a running PostgreSQL 16, 17, 18, or 19 server, `pg_config`, the
 PostgreSQL server development headers, the libpq headers and library, `make`,
 `gcc`, Go 1.26.11 or later, and golangci-lint.
 
@@ -314,8 +314,9 @@ PostgreSQL server development headers, the libpq headers and library, `make`,
     ```
 
 4. Copy the DuckDB extensions you built into the directory that pg_duckdb
-    loads them from. Copy `iceberg`, `avro`, `azure`, and `postgres_scanner`
-    into `$PGDATA/pg_duckdb/extensions/v1.5.4/linux_<arch>/`, where `<arch>` is
+    loads them from. Copy `iceberg`, `avro`, `azure`, and `postgres_scanner`,
+    and `httpfs` from the pg_duckdb build, into
+    `$PGDATA/pg_duckdb/extensions/v2.0.1/linux_<arch>/`, where `<arch>` is
     `amd64` or `arm64`.
 
 5. Add the following settings to `postgresql.conf`:
@@ -617,9 +618,9 @@ The following table lists the services and components ColdFront runs against:
 
 | Component | Version | Purpose |
 |-----------|---------|---------|
-| PostgreSQL | 16, 17, or 18 | Provides the database with native partitioning; stock PostgreSQL serves a single node, and the Docker image and distributed mode use pgEdge's PostgreSQL build with Spock. |
-| pg_duckdb | commit c04e6a2 (PR #1025), on DuckDB 1.5.4, patched | Runs Iceberg reads and writes through in-process DuckDB, with ColdFront's `EXTRACT` field-quoting patch applied. ColdFront also applies brotli's fix for CVE-2026-111497 to the DuckDB that pg_duckdb compiles, because no DuckDB release up to and including 2.0.0 has that fix (see [Patching DuckDB](docs/installation.md#patching-duckdb)). |
-| duckdb-iceberg | `v1.5-variegata` @ `5edc45f0`, patched | Provides Iceberg catalog and I/O for DuckDB, with ColdFront's seven patches applied (see [docker/Dockerfile.duckdb15-base](docker/Dockerfile.duckdb15-base)). |
+| PostgreSQL | 16, 17, 18, or 19 | Provides the database with native partitioning; stock PostgreSQL serves a single node, and the Docker image and distributed mode use pgEdge's PostgreSQL build with Spock. |
+| pg_duckdb | 1.2.3 (commit b4ef0b46), on DuckDB 2.0.1, patched | Runs Iceberg reads and writes through in-process DuckDB, with ColdFront's `EXTRACT` field-quoting patch applied. |
+| duckdb-iceberg | `f979b5b2`, the commit DuckDB 2.0.1 pins, patched | Provides Iceberg catalog and I/O for DuckDB, with ColdFront's three patches applied (see [docker/Dockerfile.duckdb15-base](docker/Dockerfile.duckdb15-base)). |
 | Lakekeeper | latest | Provides the Iceberg REST catalog (a Rust binary). |
 | S3-compatible store | any | Stores the cold data; SeaweedFS, MinIO, AWS S3, and GCS all work. |
 | Azure ADLS Gen2 | any | Stores the cold data instead of an S3 store, through `set_storage_secret_azure` and an `adls` warehouse. |
@@ -679,12 +680,12 @@ pgedge-coldfront/
 │   ├── topo/                   ← vanilla.sh (1 node) · mesh.sh (3-node Spock)
 │   └── runbooks/               ← failover-patroni.md (failover delegated to Patroni)
 ├── docker/
-│   ├── Dockerfile.duckdb15-base ← DuckDB 1.5.x base (pg_duckdb on DuckDB 1.5.4 + patched iceberg)
-│   ├── Dockerfile.duckdb15      ← thin coldfront app layer (ARG PG_MAJOR=16|17|18)
-│   ├── iceberg-*.patch          ← duckdb-iceberg patches (bakery commit-refresh, strict-reader interop, bug fixes)
+│   ├── Dockerfile.duckdb15-base ← DuckDB 2.0 base (pg_duckdb 1.2.3 on DuckDB 2.0.1 + patched iceberg and postgres_scanner)
+│   ├── Dockerfile.duckdb15      ← thin coldfront app layer (ARG PG_MAJOR=16|17|18|19)
+│   ├── iceberg-*.patch          ← duckdb-iceberg patches (bakery commit-refresh, strict-reader interop)
 │   ├── pg_duckdb-*.patch        ← pg_duckdb patch (EXTRACT field-name quoting)
-│   ├── duckdb-*.patch           ← DuckDB patch (brotli decoder fix for CVE-2026-111497)
-│   ├── iceberg-azure-extension-config-v15.cmake ← Azure ADLS extension build config
+│   ├── postgres_scanner-*.patch ← duckdb-postgres patch (a pushed-down bytea[] column)
+│   ├── iceberg-azure-extension-config-v20.cmake ← Azure ADLS extension build config
 │   ├── entrypoint.sh
 │   ├── coldfront-materialize-secret.sh ← writes the DuckDB storage secret when absent (boot step, Patroni callback)
 │   └── seaweedfs-s3.json        ← SeaweedFS S3 auth config (example)

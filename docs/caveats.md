@@ -134,8 +134,7 @@ tables:
   hot `MERGE` refuses a row below the cutoff, a cold one a row at or after it;
   insert such rows with `INSERT`, which splits them. A cold `INSERT` action
   must give the identity column a value (`OVERRIDING SYSTEM VALUE` for a
-  `GENERATED ALWAYS` one), a cold `MERGE` cannot return rows and runs one
-  `UPDATE` or `DELETE` action per statement (duckdb-iceberg's limit), and a
+  `GENERATED ALWAYS` one), a cold `MERGE` cannot return rows, and a
   `WHEN NOT MATCHED BY SOURCE` action must bound the same tier in its own
   condition. A `MERGE` that sets the partition column is refused (run the
   change as an `UPDATE`), as is one on a table with a clustered vector column
@@ -146,7 +145,7 @@ tables:
   fails with an error, because the cold rows in Iceberg would stay visible
   through the view.
 - A table or column with a cold tier cannot have a name that PostgreSQL leaves
-  unquoted but DuckDB parses as a keyword. With DuckDB 1.5.4 those names are
+  unquoted but DuckDB parses as a keyword. With DuckDB 2.0.1 those names are
   `anti`, `asof`, `at`, `by`, `describe`, `glob`, `lambda`, `pivot`,
   `pivot_longer`, `pivot_wider`, `positional`, `qualify`, `semi`, `show`,
   `summarize`, `unpack` and `unpivot`. pg_duckdb passes a table or column name

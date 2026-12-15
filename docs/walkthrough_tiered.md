@@ -508,15 +508,15 @@ The query returns:
 s3://iceberg/<table-uuid>/metadata/00023-<uuid>.gz.metadata.json
 
  file_path
------------------------------------------------------------------
- s3://iceberg/.../data/month_ts_2=656/01a0ec3d-8abb-....parquet
- s3://iceberg/.../data/month_ts_2=657/01a0ec3d-8b52-....parquet
- s3://iceberg/.../data/month_ts_2=658/01a0ec3d-8bd4-....parquet
+-------------------------------------------------------------------
+ s3://iceberg/.../data/ts_month=2024-09/01a0ec3d-8abb-....parquet
+ s3://iceberg/.../data/ts_month=2024-10/01a0ec3d-8b52-....parquet
+ s3://iceberg/.../data/ts_month=2024-11/01a0ec3d-8bd4-....parquet
 ```
 
 Real `.parquet` objects are in the bucket. The cold rows are no longer in
 PostgreSQL; they are objects in object storage. Each month's files sit under
-their own `month_ts_<n>=` directory, because the cold table is partitioned by
+their own `ts_month=` directory, because the cold table is partitioned by
 month, the way the hot table is.
 
 #### Confirming That the Table Changed Shape

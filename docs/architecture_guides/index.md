@@ -110,8 +110,8 @@ The following table describes each component, its role, and its license:
 | Component | Role | License |
 |-----------|------|---------|
 | PostgreSQL 16+ | Provides heap storage and range partitioning for the tiered hot tier. ColdFront works uniformly on PG 16, 17, and 18, because the cold-tier secret is a DuckDB persistent secret loaded at instance init, with no version-gated mechanism. | PostgreSQL |
-| pg_duckdb | Runs DuckDB in-process for Iceberg reads, writes, and analytics; the build is pg_duckdb at commit c04e6a2 (PR #1025) on DuckDB 1.5.4. The bundled `duckdb-iceberg` includes the bakery-aware commit-refresh patch (async parquet overlap, no 409); see [Cold-Write Strategy](#cold-write-strategy-stock-vs-patched-duckdb-iceberg). ColdFront also applies brotli's fix for CVE-2026-111497 to the DuckDB that pg_duckdb compiles, because no DuckDB release up to and including 2.0.0 has that fix; see [Patching DuckDB](../installation.md#patching-duckdb). | MIT |
-| coldfront | This PGXS C extension's `post_parse_analyze_hook` rewrites INSERT/UPDATE/DELETE/MERGE on registered views to the correct tier and, on a SELECT DuckDB will run, the spellings DuckDB lacks (`date_bin`, `jsonb_array_length`, the JSON builders, the JSON operators) and `pg_typeof`; `planner_hook` folds bound parameters into such a read, rewrites its `jsonb` comparisons and refuses what DuckDB would answer differently, and casts the `json` that pg_duckdb returns back to `jsonb`; `ProcessUtility_hook` handles DDL; the hook lazily ATTACHes the Iceberg catalog on the first query touching a tiered view. | PostgreSQL |
+| pg_duckdb | Runs DuckDB in-process for Iceberg reads, writes, and analytics; the build is pg_duckdb 1.2.3 (commit b4ef0b46) on DuckDB 2.0.1. The bundled `duckdb-iceberg` includes the bakery-aware commit-refresh patch (async parquet overlap, no 409); see [Cold-Write Strategy](#cold-write-strategy-stock-vs-patched-duckdb-iceberg). | MIT |
+| coldfront | This PGXS C extension's `post_parse_analyze_hook` rewrites INSERT/UPDATE/DELETE/MERGE on registered views to the correct tier and, on a SELECT DuckDB will run, the spellings DuckDB lacks (`date_bin`, `jsonb_array_length`, the JSON builders, the JSON operators) and `pg_typeof`; `planner_hook` folds bound parameters into such a read, rewrites its `jsonb` comparisons, and refuses what DuckDB would answer differently; `ProcessUtility_hook` handles DDL; the hook lazily ATTACHes the Iceberg catalog on the first query touching a tiered view. | PostgreSQL |
 | Lakekeeper | Provides the Iceberg REST catalog as a single Rust binary. | Apache 2.0 |
 | S3-compatible store or Azure ADLS Gen2 | Stores the cold data; any S3-compatible store works, including SeaweedFS, MinIO, AWS S3, and GCS, and Azure ADLS Gen2 works through `set_storage_secret_azure`. | Varies |
 | Archiver (tiered mode) | Moves rows from hot to cold; this Go binary is a thin SQL orchestrator that cron invokes. | PostgreSQL |
@@ -387,7 +387,7 @@ The following table shows the two orderings:
 | Ordering | Applies to | Behavior |
 |---|---|---|
 | stock (default) | every write on stock upstream duckdb-iceberg; a `DELETE`, `UPDATE` or `MERGE` (the cross-tier move and `vector_train`'s assignment included) on every build | The writer takes the serializer first, *then* uploads parquet and commits inside it. On an unpatched binary this is what keeps a second writer from capturing a stale parent. A write that references rows the table holds needs it on every build: its position deletes name data files by path, and a compaction or another such write committing between its scan and its commit would rewrite or remove those files, after which the deletes apply to nothing and the rows come back. |
-| async (both GUCs `on`) | appends (`INSERT`, `COPY`, the archiver's exports, the tiered `INSERT`'s cold sink) on the patched build (`iceberg-bakery-aware-commit-refresh-v15.patch`) | The statement uploads its parquet and queues the claim; the extension's transaction callback takes it at PRE_COMMIT, just before pg_duckdb's own PRE_COMMIT callback commits the Iceberg transaction, and releases it at COMMIT. Uploads overlap on one node and across nodes, an open transaction blocks no other writer, and only the short commit POST is serialized. A new data file conflicts with nothing committed in between. An append to a clustered table is checked at commit against the live centroid generation and fails with `serialization_failure` if a retrain replaced it (see [Vector Storage Architecture](../architecture_vectors.md)). |
+| async (both GUCs `on`) | appends (`INSERT`, `COPY`, the archiver's exports, the tiered `INSERT`'s cold sink) on the patched build (`iceberg-bakery-aware-commit-refresh-v20.patch`) | The statement uploads its parquet and queues the claim; the extension's transaction callback takes it at PRE_COMMIT, just before pg_duckdb's own PRE_COMMIT callback commits the Iceberg transaction, and releases it at COMMIT. Uploads overlap on one node and across nodes, an open transaction blocks no other writer, and only the short commit POST is serialized. A new data file conflicts with nothing committed in between. An append to a clustered table is checked at commit against the live centroid generation and fails with `serialization_failure` if a retrain replaced it (see [Vector Storage Architecture](../architecture_vectors.md)). |
 
 For every write but a clustered table's append, the code path and the
 application-visible behavior are identical, so the GUCs are a performance knob;
@@ -573,11 +573,11 @@ The cross-cutting limitations are:
   casts a `jsonb` column to `jsonb` on both sides, so PostgreSQL types the
   column as `jsonb`. A temporary type alias, created in the backend's DuckDB
   instance at the lazy attach, resolves the name `jsonb` to DuckDB's JSON
-  type. pg_duckdb returns DuckDB's JSON as `json`, and a cast above its scan
-  hands PostgreSQL `jsonb`. The `->>` and `->` operators reach DuckDB
-  unchanged. ColdFront's read rewrite translates the JSON operators that
-  DuckDB lacks, and compares `jsonb` values as the text PostgreSQL renders or
-  through DuckDB's `json()` function where DuckDB computes a value.
+  type. pg_duckdb casts each result column to the type of the query's column,
+  so PostgreSQL receives `jsonb`. The `->>` and `->` operators reach DuckDB
+  unchanged. ColdFront's read rewrite translates the JSON operators that DuckDB
+  lacks, and compares `jsonb` values as the text PostgreSQL renders or through
+  DuckDB's `json()` function where DuckDB computes a value.
   For the operator list and the comparison rules, see
   [Supported Column Types](../supported_types.md). Storage in Iceberg remains
   VARCHAR (Iceberg has no JSON type either). The cold sink sends the incoming
@@ -616,10 +616,10 @@ installs its hook in `_PG_init`, which runs when the postmaster loads the
 library.
 
 A two-layer image serves every deployment: a prebuilt **base**
-(`docker/Dockerfile.duckdb15-base`) including pg_duckdb (PR #1025) on DuckDB
-1.5.4 + the patched duckdb-iceberg + pgvector + the PG devel headers on a
+(`docker/Dockerfile.duckdb15-base`) including pg_duckdb 1.2.3 on DuckDB
+2.0.1 + the patched duckdb-iceberg + pgvector + the PG devel headers on a
 pgEdge `minimal` base (Spock + Snowflake), and a thin **app** layer
-(`docker/Dockerfile.duckdb15`, `--build-arg PG_MAJOR=16|17|18`) that compiles
+(`docker/Dockerfile.duckdb15`, `--build-arg PG_MAJOR=16|17|18|19`) that compiles
 coldfront on top. The same image
 plays both topology roles - vanilla leaves spock/snowflake out of
 `shared_preload_libraries`; mesh loads them (`MESH=on`, set by the entrypoint).
@@ -805,19 +805,19 @@ persistent-secret mechanism.
 
 ### duckdb-iceberg: Append to the Manifest List Instead of Rebuilding It
 
-At commit, duckdb-iceberg (v1.5) rebuilds the new snapshot's manifest list from
-every entry of the existing one (`CreateFromEntries` plus
-`IcebergAddSnapshot`), so the commit reads the whole existing manifest list.
-Under ColdFront's serialized cold-write protocol that read happens while the
-writer holds the bakery ticket, and its cost grows with the manifest-list
-length, so it inflates the serialized critical section (compaction only partly
-offsets it).
+At commit, duckdb-iceberg rebuilds the new snapshot's manifest list from every
+entry of the existing one (`IcebergCommitState::LoadExistingManifests`), so the
+commit reads the whole existing manifest list. Under ColdFront's serialized
+cold-write protocol that read happens while the writer holds the bakery ticket,
+and its cost grows with the manifest-list length, so it inflates the serialized
+critical section (compaction only partly offsets it).
 
 As the workaround in use today, the `iceberg-bakery-aware-commit-refresh` patch
-re-reads the manifest list from the freshly-loaded catalog head inside the
-ticket (`RefreshExistingManifestList`). The re-read is correct - it folds in
-any peer manifests committed since this writer staged its parquet - but it pays
-the full re-scan of the manifest list under the lock.
+reloads the table from the catalog inside the ticket
+(`IcebergTransaction::RefreshRetryTables`) and re-reads the manifest list of
+that head. The re-read is correct - it folds in any peer manifests committed
+since this writer staged its parquet - but it pays the full re-scan of the
+manifest list under the lock.
 
 The upstream shape that would drop it is a manifest-list commit that appends
 the new manifest to the existing manifest-list file, referenced by path from
