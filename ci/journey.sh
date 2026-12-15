@@ -8298,97 +8298,82 @@ dit_case() {
     dit_assert_objects "$label" "$loc" "$before" "$purge"
 }
 
+# ───────────────────────────────────────────────────────────────────────────
+# TC-153: four sessions spill at once into the temporary directory they share
+# and stay correct. DuckDB names each spill file after the process and the
+# instance that wrote it, so no session reads or deletes another's files. Each
+# session's profile reports the bytes it spilled, so the check knows every
+# session wrote to disk.
+# ───────────────────────────────────────────────────────────────────────────
 story_duckdb_spill_concurrency() {
-    step "TC-153: concurrent DuckDB spills land in their own directories and stay correct"
-    local dd base want seen pids bad i
-    dd=$(q "$HOST" "SHOW data_directory")
-    base="$dd/pg_duckdb/temp"
+    step "TC-153: concurrent DuckDB spills in one shared directory stay correct"
+    local want bad spilled n i
     want=4499998500000      # sum(0..2999999), the aggregate's answer
 
-    # Watch for spill files while the sessions run: they exist only while a
-    # query holds them, so this samples from inside the container rather than
-    # over docker exec per sample.
-    docker exec "$HOST" bash -c "rm -f /tmp/cf_spillwatch.log /tmp/cf_spillwatch.stop" 2>/dev/null
-    docker exec -d "$HOST" bash -c \
-        "rm -f /tmp/cf_spillwatch.stop; for i in \$(seq 1 400); do [ -f /tmp/cf_spillwatch.stop ] && break; ls -1 $base/*/duckdb_temp_* >> /tmp/cf_spillwatch.log 2>/dev/null; sleep 0.2; done"
-
     # Four sessions spilling at once. A 3M-group aggregate carrying a 100-byte
-    # payload per group does not fit in the 150 MB each session allows itself,
-    # so DuckDB writes it to disk: the shape that read and deleted peers' files
-    # back when every session shared one directory.
+    # payload per group does not fit in the 50 MB each session allows itself,
+    # so DuckDB writes it to disk. Each session is bounded by timeout, so the
+    # wait for them is too.
     for i in 1 2 3 4; do
-        ( qf "$HOST" >"$TMPD/spill-$i.out" 2>&1 <<'EOSQL'
-SET duckdb.max_memory = '150MB';
-SELECT current_setting('duckdb.temporary_directory');
+        ( timeout 120 docker exec -i -e PGUSER="$CF_DBUSER" -e PGDATABASE="$CF_DBNAME" "$HOST" "$CF_PSQL" -tA \
+            >"$TMPD/spill-$i.out" 2>&1 <<EOSQL
+SET duckdb.max_memory = '50MB';
+SELECT duckdb.raw_query('SET tracked_metrics = [''system.total_bytes_spilled'']');
+SELECT duckdb.raw_query('SET enable_profiling = ''json''');
+SELECT duckdb.raw_query('SET profiling_output = ''/tmp/tc153-$i.json''');
 SELECT r['s']::bigint AS s
-  FROM duckdb.query($$SELECT sum(g)::BIGINT AS s
+  FROM duckdb.query(\$\$SELECT sum(g)::BIGINT AS s
                         FROM (SELECT i % 3000000 AS g, string_agg(repeat('y',100)) AS pad
-                                FROM range(9000000) t(i) GROUP BY 1)$$) r;
+                                FROM range(9000000) t(i) GROUP BY 1)\$\$) r;
+SELECT duckdb.raw_query('SET enable_profiling = ''no_output''');
+SELECT 'SPILLED:' || (pg_read_file('/tmp/tc153-$i.json')::jsonb #>> '{system,total_bytes_spilled}');
 EOSQL
         ) &
     done
     wait
-    docker exec "$HOST" touch /tmp/cf_spillwatch.stop 2>/dev/null
+    docker exec "$HOST" bash -c "rm -f /tmp/tc153-*.json" 2>/dev/null
 
-    # Real spill files, written by DuckDB itself, under a directory named for
-    # the backend that wrote them: proof pg_duckdb used the path coldfront
-    # assigned, not merely that the GUC reads back nicely.
-    seen=$(docker exec "$HOST" bash -c "sort -u /tmp/cf_spillwatch.log 2>/dev/null | grep -c '/[0-9][0-9]*/duckdb_temp_'")
-    docker exec "$HOST" bash -c "rm -f /tmp/cf_spillwatch.log /tmp/cf_spillwatch.stop" 2>/dev/null
-    assert_eq "TC-153: DuckDB spilled into per-backend directories" "yes" \
-        "$([ "${seen:-0}" -gt 0 ] && echo yes || echo no)"
-    # Each session reports the directory its backend spills into; four sessions,
-    # four directories.
-    assert_eq "TC-153: each concurrent session spills into its own directory" "4" \
-        "$(grep -h '^/' "$TMPD"/spill-*.out 2>/dev/null | sort -u | wc -l)"
-
-    bad=0
+    spilled=0; bad=0
     for i in 1 2 3 4; do
+        n=$(extract SPILLED "$(cat "$TMPD/spill-$i.out")")
+        [ "${n:-0}" -gt 0 ] 2>/dev/null && spilled=$((spilled + 1))
         grep -qx "$want" "$TMPD/spill-$i.out" || bad=$((bad + 1))
     done
+    assert_eq "TC-153: every session spilled to disk" "4" "$spilled"
     assert_eq "TC-153: every concurrent spilling session returned the right sum" "0" "$bad"
     assert_eq "TC-153: no session read another's spill file" "0" \
         "$(grep -h "IO Error\|ERROR" "$TMPD"/spill-*.out 2>/dev/null | wc -l)"
 }
 
-story_duckdb_temp_dirs() {
-    step "TC-152: per-backend DuckDB spill directory, and reclaim of departed backends' spills"
-    local dd base livepid
+# ───────────────────────────────────────────────────────────────────────────
+# TC-152: DuckDB reclaims the spill files of a process that is gone. A backend's
+# first spill removes each file in the shared directory whose name holds the
+# PID of a process that is not running, and keeps a running process's files
+# and every file DuckDB did not name.
+# ───────────────────────────────────────────────────────────────────────────
+story_duckdb_spill_reclaim() {
+    step "TC-152: a backend's first spill removes the spill files of a process that is gone"
+    local dd base pm
     dd=$(q "$HOST" "SHOW data_directory")
     base="$dd/pg_duckdb/temp"
-
-    assert_eq "TC-152: a session's spill path ends with its own backend PID" "t" \
-        "$(q "$HOST" "SELECT current_setting('duckdb.temporary_directory') LIKE '%/' || pg_backend_pid()")"
-
-    # A PID no backend holds: its spill files go and the directory with them. A
-    # directory carrying anything else stays as it is, files included.
-    docker exec "$HOST" bash -c "mkdir -p $base/999001 $base/999002 && \
-        head -c 1M /dev/urandom > $base/999001/duckdb_temp_storage_DEFAULT-0.tmp && \
-        : > $base/999002/keepme.txt"
-    q "$HOST" "SELECT 1" >/dev/null
-    assert_eq "TC-152: the departed backend's spill directory is reclaimed" "" \
-        "$(docker exec "$HOST" bash -c "ls -d $base/999001 2>/dev/null")"
-    assert_eq "TC-152: a directory holding other files is left alone" "keepme.txt" \
-        "$(docker exec "$HOST" bash -c "ls -1 $base/999002 2>/dev/null")"
-    assert_eq "TC-152: the reclaim reports what it freed and what it cost" "1" \
-        "$(docker exec "$HOST" bash -c "grep -h 'coldfront: reclaimed .* DuckDB spill .* bytes) under .* in .* ms' $dd/log/*.log 2>/dev/null | wc -l | (read n; [ \"\$n\" -ge 1 ] && echo 1 || echo 0)")"
-
-    # A live backend keeps its directory: sweeping one would delete spills a
-    # running query is still reading.
-    docker exec -d -e PGUSER="$CF_DBUSER" -e PGDATABASE="$CF_DBNAME" "$HOST" \
-        "$CF_PSQL" -tA -c "SELECT pg_sleep(10)"
-    sleep 2
-    livepid=$(q "$HOST" "SELECT pid FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep%' AND pid <> pg_backend_pid() LIMIT 1")
-    if [ -n "$livepid" ]; then
-        docker exec "$HOST" bash -c "mkdir -p $base/$livepid && : > $base/$livepid/duckdb_temp_storage_DEFAULT-0.tmp"
-        q "$HOST" "SELECT 1" >/dev/null
-        assert_eq "TC-152: a live backend's spill directory is skipped" "duckdb_temp_storage_DEFAULT-0.tmp" \
-            "$(docker exec "$HOST" bash -c "ls -1 $base/$livepid 2>/dev/null")"
-    else
-        fail "TC-152: no live backend to check the skip against"
-    fi
-
-    docker exec "$HOST" bash -c "rm -rf $base/999002 ${livepid:+$base/$livepid}"
+    pm=$(docker exec "$HOST" head -1 "$dd/postmaster.pid")
+    docker exec -u postgres "$HOST" bash -c "mkdir -p $base && \
+        head -c 1M /dev/urandom > $base/duckdb_temp_999001_0_storage_DEFAULT-0.tmp && \
+        : > $base/duckdb_temp_999001_0_owner && \
+        : > $base/duckdb_temp_${pm}_7_storage_DEFAULT-0.tmp && \
+        : > $base/keepme.txt"
+    timeout 120 docker exec -i -e PGUSER="$CF_DBUSER" -e PGDATABASE="$CF_DBNAME" "$HOST" "$CF_PSQL" -tA \
+        >/dev/null 2>&1 <<'EOSQL'
+SET duckdb.max_memory = '50MB';
+SELECT r['s'] FROM duckdb.query($$SELECT sum(g)::BIGINT AS s
+                                    FROM (SELECT i % 3000000 AS g, string_agg(repeat('y',100)) AS pad
+                                            FROM range(9000000) t(i) GROUP BY 1)$$) r;
+EOSQL
+    assert_eq "TC-152: the spill files of a process that is gone are removed" "" \
+        "$(docker exec "$HOST" bash -c "ls $base/duckdb_temp_999001_* 2>/dev/null")"
+    assert_eq "TC-152: a running process's spill file and a file DuckDB did not name are kept" "2" \
+        "$(docker exec "$HOST" bash -c "ls $base/duckdb_temp_${pm}_7_storage_DEFAULT-0.tmp $base/keepme.txt 2>/dev/null | wc -l")"
+    docker exec "$HOST" bash -c "rm -f $base/duckdb_temp_${pm}_7_storage_DEFAULT-0.tmp $base/keepme.txt"
 }
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -9196,8 +9181,8 @@ else
     story_adopt_decoupled
     [ "$MESH" = 1 ] && story_adopt_mesh
 fi
-story_duckdb_temp_dirs     # TC-152: per-backend spill dir; departed backends' spills reclaimed
-story_duckdb_spill_concurrency  # TC-153: four sessions spilling at once stay isolated and correct
+story_duckdb_spill_reclaim     # TC-152: a backend's first spill removes the spill files of a process that is gone
+story_duckdb_spill_concurrency  # TC-153: four sessions spilling at once in one shared directory stay correct
 story_partitioned_cold_tables  # TC-186..TC-189: partition fan-out, UTC months, refusals, manifest skipping
 story_row_group_pruning        # TC-192: a time band skips the row groups outside it
 story_vector_probe_pruning     # TC-193: a vector probe skips the row groups of the clusters it does not visit
