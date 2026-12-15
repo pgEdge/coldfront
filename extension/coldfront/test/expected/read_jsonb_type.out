@@ -26,7 +26,7 @@ ERROR:  (PGDuckDB/CreatePlan) Prepared query returned an error: Catalog Error: T
 Did you mean "blob"?
 
 LINE 1: SELECT (r.j)::jsonb AS j FROM system.main.query(' SELECT ''{"a": 1}''...
-                      ^
+                      ^^^^^
 -- Rows 1 and 3 are one document written in two key orders and spacings. Rows 7
 -- and 8 are one number written with and without a fractional zero. Rows 9 and 10
 -- are two decimals that differ only past the 17th significant digit.

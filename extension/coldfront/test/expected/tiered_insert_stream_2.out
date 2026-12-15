@@ -111,9 +111,10 @@ BOOLEAN
 [ Rows: 0]
 
 
-NOTICE:  result: Success	
-BOOLEAN	
-[ Rows: 0]
+NOTICE:  result: rowcount	
+BIGINT	
+[ Rows: 1]
+-1
 
 
 NOTICE:  result: Count	
@@ -340,13 +341,13 @@ EXECUTE cf_nan_param('NaN');
 ERROR:  (PGDuckDB/pgduckdb_raw_query_cpp) Conversion Error: Could not convert string "NaN" to DECIMAL(10,2)
 
 LINE 1: UPDATE temp.main.cf_stream_num SET amount = 'NaN'   WHERE (ts = '2026-01-02 00:00:00+00'::timestamptz)
-                                                    ^
+                                                    ^^^^^
 PREPARE cf_nan_list (numeric[]) AS UPDATE public.cf_stream_num SET amounts = $1 WHERE ts = '2026-01-02';
 EXECUTE cf_nan_list('{1,NaN}');
 ERROR:  (PGDuckDB/pgduckdb_raw_query_cpp) Conversion Error: Could not convert string "NaN" to DECIMAL(38,10)
 
-LINE 1: UPDATE temp.main.cf_stream_num SET amounts = ['1', 'NaN']   WHERE (ts = '2026-01-02 00:00:00+00'::timesta...
-                                                      ^
+LINE 1: UPDATE temp.main.cf_stream_num SET amounts = ['1', 'NaN']   WHERE (ts = '2026-01-02 00:00:00+00'::timest...
+                                                     ^^^^^^^^^^^^
 \set VERBOSITY default
 DEALLOCATE cf_nan_param;
 DEALLOCATE cf_nan_list;
