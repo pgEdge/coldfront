@@ -2,7 +2,8 @@
 # ci/matrix.sh — the ColdFront CI gate.
 #
 # Runs the host-side preflight ONCE (gofmt, go vet, golangci-lint, shellcheck,
-# hadolint, actionlint, unit tests, build),
+# hadolint, actionlint, unit tests, build, docs, base recipe hash, released
+# extension scripts),
 # then exercises the canonical user journey (ci/journey.sh) across deployment
 # cells. The journey is the single spec; a "cell" is one
 # PG-major × topology × mode × target combination. Per-cell the topology script
@@ -118,6 +119,20 @@ preflight() {
         fail "ci/base-ref.sh: got '$tag'"; rm -rf "$tmp"; exit 1
     fi
     rm -rf "$tmp"
+
+    # A database on a release runs that release's extension scripts, and
+    # reaches a later version only through upgrade scripts, so a script a
+    # release shipped never changes: a later change goes in a new upgrade script.
+    step "preflight 12: extension scripts the latest release shipped"
+    local rel f changed=""
+    if ! rel="$(latest_release)"; then fail "no vX.Y.Z release tag, locally or on origin"; exit 1; fi
+    for f in $(git ls-tree --name-only "$rel" extension/coldfront/ | grep '/coldfront--.*\.sql$' || true); do
+        git diff --quiet "$rel" -- "$f" || changed="$changed $f"
+    done
+    if [ -n "$changed" ]; then
+        fail "changed since $rel shipped them:$changed (put the change in a new upgrade script)"; exit 1
+    fi
+    pass "the extension scripts $rel shipped are unchanged"
 }
 
 # ── Cells ────────────────────────────────────────────────────────────────────

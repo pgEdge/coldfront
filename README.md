@@ -645,7 +645,7 @@ convention:
   data-writing extension, where a release that keeps the same behavior and adds
   one safety fix must be easy to recognize.
 - The PostgreSQL extension uses the conventional two-part version in its
-  control file (`default_version = '1.0'`) and upgrade-script filenames
+  control file (`default_version = '1.1'`) and upgrade-script filenames
   (`coldfront--1.0--1.1.sql`), as is standard for PostgreSQL extensions.
 
 The two map cleanly: extension `1.0` ships inside release `v1.0.0`, and a patch
