@@ -117,10 +117,13 @@ tables:
   `UPDATE` or `DELETE` keeps `RETURNING`, a cold or dual-tier one cannot
   return rows, and a cross-tier move cannot be a `WITH` entry. A statement may
   write a tiered view once, and the nested write may not have a `WITH` clause
-  of its own. A cold write reads the rows of the statement's other `WITH`
-  entries, which PostgreSQL runs in the caller's transaction, including an
-  entry that modifies data. A statement that holds a nested write and also
-  reads a tiered view runs in DuckDB as a whole, and pg_duckdb refuses it
+  of its own. PostgreSQL runs a `WITH` entry that modifies data in the
+  caller's transaction, and the cold write reads the rows the entry returned.
+  PostgreSQL also runs a `SELECT` entry that such an entry, the hot half of a
+  dual-tier write, or a nested write reads, and the cold write reads its rows
+  too. A `SELECT` entry that only a top-level cold write reads runs in DuckDB
+  with the rest of the cold write. A statement that holds a nested write and
+  also reads a tiered view runs in DuckDB as a whole, and pg_duckdb refuses it
   ("DuckDB does not support modifying CTEs"); read the hot table, or split the
   statement.
 - `MERGE INTO <view>`, on PostgreSQL 17 and later (16 allows `MERGE` on tables
