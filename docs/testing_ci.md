@@ -7,11 +7,11 @@ additional cross-node stories, and cells that use vended credentials skip the
 checks that read the object store directly, such as the object-store
 assertions after a table is dropped. `ci/matrix.sh` drives the cells, and the
 scripts in `ci/topo/` bring up each topology. Every cell uses the same DuckDB
-1.5 app image,
+2.0 app image,
 [`docker/Dockerfile.duckdb15`](https://github.com/pgEdge/ColdFront/blob/main/docker/Dockerfile.duckdb15),
 built on the prebuilt
 [base image](https://github.com/pgEdge/ColdFront/blob/main/docker/Dockerfile.duckdb15-base)
-with `--build-arg PG_MAJOR=16`, `17`, or `18`. To build ColdFront before you
+with `--build-arg PG_MAJOR=16`, `17`, `18`, or `19`. To build ColdFront before you
 test it, see [Installing ColdFront](installation.md).
 
 ## Pre-Commit Gate
@@ -129,7 +129,7 @@ the user journey in every combination of the following dimensions:
 
 | Dimension | Values |
 |---|---|
-| PostgreSQL version | 16, 17, and 18 |
+| PostgreSQL version | 16, 17, 18, and 19 |
 | Topology | vanilla (a single node) and mesh (three Spock nodes) |
 | Operating mode | tiered and decoupled |
 | Role | primary and standby |
