@@ -3192,6 +3192,49 @@ SQL
 }
 
 # ───────────────────────────────────────────────────────────────────────────
+# Story: TC-301, cold reads under REPEATABLE READ. A transaction at that level
+# reads every cold table as it was at its first cold read, so a table it first
+# reads after another session's commit does not show that commit. The same
+# session's next transaction, at READ COMMITTED, reads the table's latest
+# state. Each psql session is bounded by timeout and statement_timeout.
+# ───────────────────────────────────────────────────────────────────────────
+story_cold_repeatable_read() {
+    step "TC-301: a REPEATABLE READ transaction reads every cold table as of its first cold read"
+    local t r w i out
+    for t in cf_rra cf_rrb; do
+        q "$HOST" "SELECT coldfront.create_iceberg_table('public','$t','[{\"name\":\"id\",\"type\":\"bigint\"}]'::jsonb);" >/dev/null 2>&1
+        q "$HOST" "INSERT INTO $t VALUES (1);" >/dev/null
+    done
+    out="$TMPD/tc301.out"
+    timeout 70 docker exec -i -e PGUSER="$CF_DBUSER" -e PGDATABASE="$CF_DBNAME" \
+        -e PGOPTIONS="-c statement_timeout=60s" "$HOST" "$CF_PSQL" -tA >"$out" 2>&1 <<'SQL' &
+SET application_name = 'cf_tc301_reader';
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT 'a=' || count(*) FROM cf_rra;
+SELECT pg_sleep(6);
+SELECT 'b=' || count(*) FROM cf_rrb;
+SELECT 'a2=' || count(*) FROM cf_rra;
+COMMIT;
+SELECT 'rc_b=' || count(*) FROM cf_rrb;
+SQL
+    r=$!
+    for i in $(seq 1 40); do
+        [ "$(q "$HOST" "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'cf_tc301_reader' AND wait_event = 'PgSleep';")" = 1 ] && break
+        sleep 0.25
+    done
+    w=$(q_may "$HOST" "INSERT INTO cf_rra VALUES (2); INSERT INTO cf_rrb VALUES (2); SELECT 'written';")
+    wait "$r"
+    assert_eq "TC-301: the other session's rows were committed while the transaction was open" "written" "$(tail -n 1 <<<"$w")"
+    assert_eq "TC-301: the transaction's first read, its later first read of another table, and its second read show the state at its first cold read" "a=1 b=1 a2=1" \
+        "$(grep -E '^(a|b|a2)=' "$out" | tr '\n' ' ' | sed 's/ $//')"
+    assert_eq "TC-301: the session's next transaction, at READ COMMITTED, reads the latest state" "rc_b=2" "$(grep '^rc_b=' "$out")"
+    for t in cf_rra cf_rrb; do
+        q "$HOST" "SELECT coldfront.drop_iceberg_table('public','$t', true);" >/dev/null 2>&1
+    done
+    rm -f "$out"
+}
+
+# ───────────────────────────────────────────────────────────────────────────
 # Story 6g: the compactor claims the reference cold writes claim, on a table
 # create_iceberg_table() made (TC-183) and on one adoption registered (TC-184),
 # as on the archiver's. Every registration stores one spelling, each part
@@ -9126,6 +9169,7 @@ if [ "$MODE" = "tiered" ]; then
                             # snapshot/small-file bloat compaction leaves (Lakekeeper can't)
     story_expiry_vs_reader  # TC-225: an expiry shorter than an open transaction fails its next scan
     [ "$MESH" = 1 ] || story_start_snapshot_expired  # a write whose start snapshot expired works from the latest state
+    story_cold_repeatable_read    # TC-301: REPEATABLE READ reads every cold table as of its first cold read
     story_compactor_claim_matches_writes  # the compactor waits for a cold write's claim on created and adopted tables
     story_writes_plpgsql
     story_app_privilege          # non-superuser onboarding + cold I/O (mesh: cross-node + SD bakery)

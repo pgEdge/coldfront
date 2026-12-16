@@ -31,15 +31,25 @@ tables:
   `postgres` style unless a positive field follows a negative one; it refuses
   the `sql_standard` and `iso_8601` styles. Set `IntervalStyle` to
   `postgres_verbose` in a session whose reads spell out such an interval.
-- Cross-tier isolation differs from PG-native isolation. The cold tier keeps
-  one Iceberg snapshot for the whole transaction, even at READ COMMITTED, so a
-  commit by another session after the transaction's first cold read stays
-  invisible until the transaction ends. The hot tier follows PostgreSQL's own
+- Cross-tier isolation differs from PG-native isolation. The cold tier reads
+  a table as it was when the transaction first reads it, and keeps that state
+  until the transaction ends, even at READ COMMITTED: a commit by another
+  session after that read stays invisible to the transaction. At READ
+  COMMITTED, a cold table that the transaction first reads later shows the
+  commits made until that read. At REPEATABLE READ and SERIALIZABLE, the
+  transaction reads every cold table as it was at the transaction's first cold
+  read, when pg_duckdb starts its DuckDB transaction; a commit made after the
+  transaction's first statement and before its first cold read is visible on
+  the cold tier but not on the hot tier. The hot tier follows PostgreSQL's own
   isolation level, so at READ COMMITTED a later statement can see new hot rows
-  but not new cold ones. Within one transaction, a read of a tiered or
-  decoupled table sees the transaction's own writes on both tiers. The held
-  snapshot is also why the compactor's `--expire-older-than` must stay longer
-  than the longest transaction that reads the table (see
+  but not new cold rows of a table that the transaction has read. Within one
+  transaction, a read of a tiered or decoupled table sees the transaction's
+  own writes on both tiers. A cold `DELETE` fails at `COMMIT`, with an error
+  that asks for the `DELETE` to be run again, when another session committed
+  to the table after the state that the transaction reads; run the
+  transaction again, as after a serialization failure. The held state is also
+  why the compactor's `--expire-older-than` must stay longer than the longest
+  transaction that reads the table (see
   [Compacting the Cold Tier](compaction.md)).
 - One transaction block cannot hold both a PostgreSQL write and a cold-tier
   write unless `duckdb.unsafe_allow_mixed_transactions` is on. pg_duckdb

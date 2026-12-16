@@ -230,6 +230,9 @@ collect_cold_params(Query *query, ColdParamSet *ps)
  * transaction, so an abort rolls the DuckDB ATTACH back.
  */
 static bool coldfront_ice_attached = false;
+/* Whether this session's DuckDB connection has iceberg_use_metadata_log on;
+ * see ensure_ice_attached_once. */
+static bool coldfront_metadata_log = false;
 
 /*
  * GUC: controls what happens when a WHERE clause cannot be proven to target
@@ -4295,33 +4298,51 @@ emit_tiered_insert(Query *query, TieredViewInfo *info, ColdParamSet *ps,
 }
 
 /*
- * Call coldfront.ensure_attached() via SPI.  Used on the cold and dual
- * paths so duckdb.raw_query() has the Iceberg catalog attached.
- */
-static void
-ensure_attached_via_spi(void)
-{
-    if (SPI_connect() == SPI_OK_CONNECT)
-    {
-        SPI_execute("SELECT coldfront.ensure_attached()", false, 0);
-        SPI_finish();
-    }
-}
-
-/*
- * Attach the Iceberg 'ice' catalog at most once per session.  The guard makes
+ * Attach the Iceberg 'ice' catalog at most once per session, and make the
+ * transaction's cold reads follow its isolation level.  The guard makes
  * repeat calls free, so both the read path (first tiered-view SELECT) and the
  * cold-DML path call it cheaply.  coldfront.ensure_attached() uses ATTACH IF
  * NOT EXISTS and has NO plpgsql EXCEPTION clause, so this runs in the top
  * transaction (pg_duckdb hard-rejects ATTACH inside a subtransaction).  Cleared
  * on transaction abort (coldfront_xact_callback).
+ *
+ * coldfront.ensure_attached() sets duckdb-iceberg's iceberg_use_metadata_log
+ * off for the instance, so duckdb-iceberg (ICEBERG_REF f979b5b2) loads a table
+ * at its latest state when a transaction first reads it: a READ COMMITTED
+ * write that took the claim reads the table as the last writer left it.  A
+ * REPEATABLE READ or SERIALIZABLE transaction turns the log on for the
+ * session, so every table it reads is loaded as it was when its DuckDB
+ * transaction began, which pg_duckdb begins at the transaction's first DuckDB
+ * statement; the setting is issued before that statement.  A session setting
+ * outlives the transaction that sets it, aborted or not, so it is issued only
+ * when the isolation level calls for the other value, with client messages
+ * at WARNING so that duckdb.raw_query's result notice does not reach the
+ * client.
  */
 static void
 ensure_ice_attached_once(void)
 {
-    if (coldfront_ice_attached)
+    bool snapshot = IsolationUsesXactSnapshot();
+
+    if (coldfront_ice_attached && snapshot == coldfront_metadata_log)
         return;
-    ensure_attached_via_spi();
+    if (SPI_connect() != SPI_OK_CONNECT)
+        return;
+    if (!coldfront_ice_attached)
+        SPI_execute("SELECT coldfront.ensure_attached()", false, 0);
+    if (snapshot != coldfront_metadata_log)
+    {
+        int nest = NewGUCNestLevel();
+
+        (void) set_config_option("client_min_messages", "warning", PGC_USERSET, PGC_S_SESSION,
+                                 GUC_ACTION_SAVE, true, 0, false);
+        SPI_execute(snapshot ? "SELECT duckdb.raw_query('SET SESSION iceberg_use_metadata_log = true')"
+                             : "SELECT duckdb.raw_query('RESET SESSION iceberg_use_metadata_log')",
+                    false, 0);
+        AtEOXact_GUC(true, nest);
+        coldfront_metadata_log = snapshot;
+    }
+    SPI_finish();
     coldfront_ice_attached = true;
 }
 
@@ -4957,8 +4978,7 @@ cf_maybe_attach_for_read(Query *query)
         return;
     if (cf_try_reroute_hot_read(query))
         return;   /* rewritten to the hot heap; runs in plain PostgreSQL */
-    if (!coldfront_ice_attached)
-        ensure_ice_attached_once();
+    ensure_ice_attached_once();
     cf_maybe_inject_probe(query);
     cf_normalize_read(query);
 }
@@ -7851,8 +7871,7 @@ coldfront_planner(Query *parse, const char *query_string, int cursor_options,
                 }
                 parse = query_tree_mutator(parse, fold_params_mutator, &fc, 0);
             }
-            if (!coldfront_ice_attached)
-                ensure_ice_attached_once();
+            ensure_ice_attached_once();
             parse = (Query *) cf_json_builder_mutator((Node *) parse, &jc);
         }
     }

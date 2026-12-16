@@ -557,7 +557,7 @@ The following table shows the status of each ACID property in decoupled mode:
 | Atomicity (multi-statement tx, graceful) | Yes. pg_duckdb's `XactCallback` ties the DuckDB transaction to PG's, so PG `ROLLBACK` undoes pending Iceberg writes. |
 | Atomicity (multi-statement tx, backend crash) | Partial. pg_duckdb commits the Iceberg snapshot at PRE_COMMIT, so a backend crash after that but before the PG commit record leaves the Iceberg write committed and the PG side lost. A crash after the Parquet upload but before the commit POST leaves unreferenced objects, which the compactor's orphan pass reclaims. |
 | Consistency | Yes, within a snapshot: Iceberg's serializable model and Lakekeeper's optimistic concurrency provide it. |
-| Isolation | Read-your-own-write within a tx works. Both the wrapper view, which reads through `duckdb.query('SELECT * FROM ice.…')`, and the plain `iceberg_scan('ice.…')` form read one Iceberg snapshot for the whole transaction: pg_duckdb runs one DuckDB transaction per PostgreSQL transaction, and duckdb-iceberg resolves the table as of that transaction's start. A commit by another session after the transaction's first read therefore stays invisible until the transaction ends, at READ COMMITTED as well as REPEATABLE READ (see [Limitations](#limitations)). pg_duckdb's planner folds the view's `duckdb.query(...)` into the same `ICEBERG_SCAN` plan as `iceberg_scan`, with identical predicate pushdown. |
+| Isolation | Read-your-own-write within a tx works. Both the wrapper view, which reads through `duckdb.query('SELECT * FROM ice.…')`, and the plain `iceberg_scan('ice.…')` form read a table as the transaction first reads it, and keep that state until the transaction ends: pg_duckdb runs one DuckDB transaction per PostgreSQL transaction, and duckdb-iceberg keeps the table it loaded for the rest of that transaction. At READ COMMITTED, duckdb-iceberg loads a table at its latest state when the transaction first reads it. At REPEATABLE READ and SERIALIZABLE, ColdFront turns on duckdb-iceberg's `iceberg_use_metadata_log` for the session, so duckdb-iceberg loads every table as it was when the DuckDB transaction began, at the transaction's first cold read (see [Limitations](#limitations)). pg_duckdb's planner folds the view's `duckdb.query(...)` into the same `ICEBERG_SCAN` plan as `iceberg_scan`, with identical predicate pushdown. |
 | Durability | Yes. Iceberg commits are durable on the object store once Lakekeeper acknowledges them, which is stronger than PG WAL on local disk for many production setups. |
 
 ## Concurrency / Horizontal Scaling - The Bakery Protocol
@@ -859,8 +859,9 @@ Decoupled (iceberg-only) is the right choice when:
   [Tiered-Specific Limitations](architecture_tiered.md#tiered-specific-limitations)
   section of the Tiered Mode page), no PK rebuild after bulk load, no
   partition-management script.
-- You can accept that cold reads in one transaction share one Iceberg snapshot,
-  even at READ COMMITTED (see [Limitations](#limitations)). Tables created via
+- You can accept that a transaction reads each cold table as it was at the
+  transaction's first read of that table, even at READ COMMITTED (see
+  [Limitations](#limitations)). Tables created via
   `create_iceberg_table()` are queried with plain SQL through the wrapper view;
   the verbose `iceberg_scan` / `raw_query` syntax applies only to tables used
   without the helper.
@@ -881,10 +882,13 @@ Tiered (the default) is the right choice when:
 
 Decoupled mode has the following limitations:
 
-- The cold tier keeps one Iceberg snapshot for the whole transaction, even at
-  READ COMMITTED: a commit by another session after the transaction's first
-  cold read stays invisible until the transaction ends, where PostgreSQL would
-  show it to the next statement.
+- A transaction reads a cold table as it was when the transaction first read
+  it, even at READ COMMITTED: a commit by another session after that read
+  stays invisible until the transaction ends, where PostgreSQL would show it
+  to the next statement. At REPEATABLE READ and SERIALIZABLE, every cold table
+  is read as it was at the transaction's first cold read; see
+  [Understanding ColdFront Caveats](caveats.md) for the details and for a cold
+  `DELETE` that fails at `COMMIT`.
 - A transaction block that writes a decoupled table cannot also write a
   PostgreSQL table unless `duckdb.unsafe_allow_mixed_transactions` is on:
   pg_duckdb refuses the PostgreSQL write, or the `COMMIT` when that write came
