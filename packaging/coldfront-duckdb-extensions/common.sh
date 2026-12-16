@@ -8,8 +8,9 @@
 # so that path segment MUST be the clean engine version (see below).
 
 # --- DuckDB ENGINE version: the SINGLE source of truth --------------------------
-# Drives the install-path segment, OVERRIDE_GIT_DESCRIBE, and the duckdb clone
-# tag. It is ALWAYS the clean engine version (e.g. 2.0.1) — never decorated with a
+# Drives the install-path segment, the engine version in each extension's
+# footer, and the duckdb clone tag.
+# It is ALWAYS the clean engine version (e.g. 2.0.1) — never decorated with a
 # pre-release pretag, because DuckDB looks up extensions under v<engine_version>/,
 # which is fixed regardless of the ColdFront release's rc/beta status. Keep in
 # lockstep with pg_duckdb's bundled DuckDB. Overridable via COMPONENT_VERSION.
