@@ -558,9 +558,12 @@ after the last node runs the new release.
 
 ### Upgrading a Package Installation
 
-Upgrade the ColdFront packages with the package manager, which also upgrades
-the pg_duckdb and DuckDB extension packages that the new release depends on.
-The DuckDB extension package installs the extensions for each DuckDB version
+Upgrade the ColdFront packages, the pg_duckdb package, and the DuckDB
+extension package in one package manager transaction. The ColdFront extension
+package requires the other two packages without a minimum version, so an
+upgrade of that package alone keeps the earlier pg_duckdb and DuckDB
+extensions, and the new `coldfront` extension does not run on them. The
+DuckDB extension package installs the extensions for each DuckDB version
 in a directory of their own under `duckdb.extension_directory`, so the
 existing configuration loads the new extensions. Restart PostgreSQL, and then
 update the extensions as [Updating the Extensions](#updating-the-extensions)
