@@ -3596,21 +3596,54 @@ cf_outer_head(DeparseResult *dr, const char *outer)
 }
 
 /*
+ * Whether the WITH clause of an INSERT's source names an entry as its leading
+ * clause does: the statement's own, or for a nested write the entries of the
+ * statement around it (outer).
+ */
+static bool
+cf_source_with_shadows(Query *query, List *outer)
+{
+    List     *leading = list_concat_copy(query->cteList, outer);
+    ListCell *lr, *ls, *ll;
+
+    foreach(lr, query->rtable)
+    {
+        RangeTblEntry *rte = lfirst_node(RangeTblEntry, lr);
+
+        if (rte->rtekind != RTE_SUBQUERY)
+            continue;
+        foreach(ls, rte->subquery->cteList)
+        {
+            foreach(ll, leading)
+            {
+                if (strcmp(lfirst_node(CommonTableExpr, ls)->ctename,
+                           lfirst_node(CommonTableExpr, ll)->ctename) == 0)
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+/*
  * A cold INSERT with its leading WITH clause (dr) moved behind the target and
  * column list, so the statement opens with INSERT, which
  * _exec_iceberg_with_claim takes for an append. A source that opens a WITH
  * clause of its own gets one clause, the leading entries first since the
  * source's may read them, and RECURSIVE in front when either clause has it.
- * DEFAULT VALUES takes no WITH clause, so that statement keeps its leading one.
+ * DEFAULT VALUES takes no WITH clause, and one clause cannot name two entries
+ * alike, so that statement and one whose source names an entry as its leading
+ * clause does (cf_source_with_shadows) keep the leading clause in front.
  */
 static char *
-build_cold_insert(DeparseResult *dr, TieredViewInfo *info, Query *query)
+build_cold_insert(DeparseResult *dr, TieredViewInfo *info, Query *query, List *outer)
 {
     const char *src = skip_override_clause(skip_leading_collist(dr->rest), query->override);
     const char *body = src, *with = dr->orig_sql;
     size_t      wk, sk, hl = dr->head_len;
 
-    if (dr->head_len == 0 || strncmp(src, "DEFAULT VALUES", 14) == 0) /* nosemgrep */
+    if (dr->head_len == 0 || strncmp(src, "DEFAULT VALUES", 14) == 0 || /* nosemgrep */
+        cf_source_with_shadows(query, outer))
         return build_cold_dml(dr, info, query);
     if (strncmp(src, "WITH ", 5) == 0) /* nosemgrep */
     {
@@ -3666,7 +3699,7 @@ emit_cold(Query *query, TieredViewInfo *info, ColdParamSet *ps, bool in_plpgsql)
         head = pnstrdup(pdr.orig_sql, pdr.head_len);
     }
     cf_outer_head(&dr, cf_outer_entries(query, ps, &mixed));
-    cold_dml = query->commandType == CMD_INSERT ? build_cold_insert(&dr, info, query)
+    cold_dml = query->commandType == CMD_INSERT ? build_cold_insert(&dr, info, query, ps->outer_ctes)
                                                 : build_cold_dml(&dr, info, query);
     if (query->commandType == CMD_MERGE)
         cold_dml = rewrite_merge_inserts(cold_dml, query, info, true);

@@ -4056,8 +4056,9 @@ EOSQL
     # RETURNING, one SELECT entry that PostgreSQL and DuckDB both read, and
     # INSERTs with WITH entries, a nested one whose source has entries of its
     # own and one with a leading clause, which stay appends that take their
-    # claim at COMMIT. Then an entry that returns two columns of one name, and a
-    # SELECT entry that reads a PostgreSQL table, which DuckDB runs.
+    # claim at COMMIT. Then an entry that returns two columns of one name, a
+    # SELECT entry that reads a PostgreSQL table, which DuckDB runs, and INSERTs
+    # whose source WITH names an entry as the WITH clause in front of it does.
     q "$HOST" "SELECT coldfront.create_iceberg_table('public','tc295_dec','[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"coldfront_entry_0\",\"type\":\"text\"},{\"name\":\"v\",\"type\":\"text\"}]'::jsonb);" >/dev/null
     O=$(qf "$HOST" <<EOSQL
 CREATE TABLE tc295_q (id bigint);
@@ -4105,6 +4106,12 @@ INSERT INTO tc295_src VALUES (11);
 INSERT INTO tc295_dec (id, v) VALUES (11, 'pg_entry');
 WITH s AS (SELECT id FROM tc295_src) DELETE FROM tc295_dec WHERE id IN (SELECT id FROM s);
 SELECT 'PGENTRY:' || count(*) FROM tc295_dec WHERE v = 'pg_entry';
+WITH x AS (SELECT 10 AS n), y AS (SELECT n FROM x)
+INSERT INTO tc295_dec (id, v) WITH x AS (SELECT 20 AS n) SELECT y.n + x.n, 'same_name' FROM y CROSS JOIN x;
+WITH x AS (SELECT 6 AS n),
+     w AS (INSERT INTO tc295_dec (id, v) WITH x AS (SELECT n + 1 AS n FROM x) SELECT n, 'same_name' FROM x)
+SELECT 1;
+SELECT 'SAMENAME:' || string_agg(id::text, ',' ORDER BY id) FROM tc295_dec WHERE v = 'same_name';
 DROP TABLE tc295_q, tc295_log, tc295_src;
 EOSQL
 )
@@ -4118,6 +4125,7 @@ EOSQL
     assert_eq "TC-295: and reads them" "6,7,8" "$(extract OWNWITH "$O")"
     assert_eq "TC-295: an entry with two columns of one name feeds a cold write" "0" "$(extract DUPNAMES "$O")"
     assert_eq "TC-295: a SELECT entry that reads a PostgreSQL table feeds a cold write" "0" "$(extract PGENTRY "$O")"
+    assert_eq "TC-295: an INSERT, nested or not, whose source WITH names an entry as its leading WITH does reads each in its scope" "7,30" "$(extract SAMENAME "$O")"
     q "$HOST" "SELECT coldfront.drop_iceberg_table('public','tc295_dec', true);" >/dev/null 2>&1
     q "$HOST" "DELETE FROM events WHERE status LIKE 'tc295%';" >/dev/null 2>&1
 }
