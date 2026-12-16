@@ -129,7 +129,9 @@ COMMIT;
 The Iceberg table changes in one commit, so a reader sees the table either
 before or after the change, and another session's write to the table waits
 for the `COMMIT`. The `UPDATE` rewrites every row of the table, and the new
-column comes last in the view and in the Iceberg table.
+column comes last in the view and in the Iceberg table. The procedure does not
+apply to a column that the table is partitioned on; Iceberg refuses to drop
+such a column, and the failed transaction leaves the table unchanged.
 
 ## Adopting a Table That Already Exists in the Catalog
 
