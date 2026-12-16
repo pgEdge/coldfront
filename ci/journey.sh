@@ -6969,8 +6969,8 @@ story_pg_recreate() {
         else fail "TC-277: boot step did not write the DuckDB storage secret"; fi
     fi
     assert_eq "TC-277: cold row count unchanged after the recreation" "$before" "$(q "$HOST" "$cold")"
-    assert_eq "TC-277: the cold read loaded this image's duckdb-iceberg, not a downloaded stock build" "1" \
-        "$(docker exec "$HOST" sh -c 'sha256sum "$PGDATA/pg_duckdb/extensions/$COLDFRONT_DUCKDB_VERSION/$COLDFRONT_DUCKDB_PLATFORM/iceberg.duckdb_extension" /opt/coldfront/iceberg/iceberg.duckdb_extension | cut -d" " -f1 | sort -u | wc -l')"
+    assert_eq "TC-277: the cold read loaded this image's duckdb-iceberg, not a downloaded stock build" "same" \
+        "$(docker exec "$HOST" sh -c 'a=$(sha256sum < "$PGDATA/pg_duckdb/extensions/$COLDFRONT_DUCKDB_VERSION/$COLDFRONT_DUCKDB_PLATFORM/iceberg.duckdb_extension") && b=$(sha256sum < /opt/coldfront/iceberg/iceberg.duckdb_extension) && [ "$a" = "$b" ] && echo same')"
 }
 
 # ───────────────────────────────────────────────────────────────────────────
