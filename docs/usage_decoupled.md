@@ -129,7 +129,9 @@ transaction that changes both the columns and the rows of the table fails at
 `COMMIT`. Stop writes to the table while the statements run, because a row
 written after the `UPDATE` keeps its date only in the column that `DROP COLUMN`
 removes. The `UPDATE` rewrites every row of the table, and the new column comes
-last in the view and in the Iceberg table.
+last in the view and in the Iceberg table. The procedure does not apply to a
+column that the table is partitioned on, because Iceberg refuses to drop such a
+column.
 
 ## Adopting a Table That Already Exists in the Catalog
 
