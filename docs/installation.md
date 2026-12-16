@@ -570,10 +570,22 @@ describes.
 
 Repeat the steps in
 [Building ColdFront from Source on Bare Metal](#building-coldfront-from-source-on-bare-metal)
-with the source of the new release. Step 7 of
-[Preparing pg_duckdb and the DuckDB Extensions](#preparing-pg_duckdb-and-the-duckdb-extensions)
-copies the extensions into the directory for the new DuckDB version. Restart
-PostgreSQL, and then update the extensions as
+with the source of the new release, with two changes to the steps in
+[Preparing pg_duckdb and the DuckDB Extensions](#preparing-pg_duckdb-and-the-duckdb-extensions).
+Run those steps from a new, empty working directory, so that the steps clone
+pg_duckdb, duckdb-iceberg, and vcpkg at the versions that the new release
+builds with. The ColdFront checkout from the earlier build already exists; in
+step 2, use the following commands in place of the `git clone` command to
+update the checkout to the new release:
+
+```bash
+git -C "$HOME/coldfront" fetch --tags
+git -C "$HOME/coldfront" checkout <release-tag>
+export COLDFRONT_SRC=$HOME/coldfront
+```
+
+Step 7 copies the extensions into the directory for the new DuckDB version.
+Restart PostgreSQL, and then update the extensions as
 [Updating the Extensions](#updating-the-extensions) describes.
 
 ### Upgrading a Docker Installation
