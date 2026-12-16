@@ -67,7 +67,9 @@ echo "Building extensions (make release)..."
     export EXT_CONFIG="${ICE}/extension_config.cmake"
     # DuckDB stamps this as the engine version in the extension metadata footer;
     # it MUST match the loading engine (pg_duckdb's bundled DuckDB) exactly.
-    export OVERRIDE_GIT_DESCRIBE="v${DUCKDB_VERSION}"
+    # DuckDB's build reads it from DUCKDB_VERSION in the environment, which
+    # holds the version without its v outside this subshell.
+    export DUCKDB_VERSION="v${DUCKDB_VERSION}"
     # Cap parallelism to bound peak memory (DuckDB can OOM at high -j).
     export CMAKE_BUILD_PARALLEL_LEVEL=4
     make -j4 release
