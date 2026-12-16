@@ -241,7 +241,7 @@ COPY --from=iceberg-builder /build/duckdb-iceberg/build/release/extension/azure/
 COPY --from=iceberg-builder /build/duckdb-iceberg/build/release/extension/postgres_scanner/postgres_scanner.duckdb_extension /opt/coldfront/iceberg/postgres_scanner.duckdb_extension
 # httpfs, from pg_duckdb's own DuckDB build: pg_duckdb 1.2.3's default build
 # loads it as an extension instead of linking it into libduckdb, and the
-# entrypoint places it with the others because autoinstall is off.
+# entrypoint places it with the others, so DuckDB loads this build.
 COPY --from=build /build/pg_duckdb/third_party/duckdb/build/release/extension/httpfs/httpfs.duckdb_extension /opt/coldfront/iceberg/httpfs.duckdb_extension
 # DuckDB's platform string is linux_<arch> with the SAME arch tokens buildx uses
 # (amd64/arm64), so the extension dir is just linux_${TARGETARCH}. The entrypoint
