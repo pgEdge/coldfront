@@ -396,8 +396,8 @@ always uses the current source:
     ```
 
     pgEdge also publishes the base image as
-    `ghcr.io/pgedge/coldfront-duckdb-base:pg16`, `:pg17`, and `:pg18`, and
-    tags the image each release builds on with the release version, for
+    `ghcr.io/pgedge/coldfront-duckdb-base:pg16`, `:pg17`, `:pg18`, and `:pg19`,
+    and tags the image each release builds on with the release version, for
     example `ghcr.io/pgedge/coldfront-duckdb-base:pg18-v1.0.0`. If you skip
     this step, the next step uses the published image and needs no repository
     client certificate. To build on another published image, such as the
