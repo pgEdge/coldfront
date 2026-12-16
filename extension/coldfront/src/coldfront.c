@@ -4374,15 +4374,9 @@ reject_cold_returning(Query *query, const char *vname)
 
 /*
  * Refuse a WITH entry that modifies data on a write that runs in DuckDB. DuckDB
- * 1.5.4 (the pinned build) has no data-modifying WITH: its parser takes only a
- * SELECT as an entry's body. DuckDB 2.0 (branch v2.0-cyanoptera) runs INSERT,
- * UPDATE and DELETE entries, so on it the WITH can ship whole, the entry's
- * write running through the pglocal attachment on the terms a source table
- * read has (committed rows, the attachment's role). That also needs
- * duckdb-postgres to return the rows of such a write, which it refuses
- * ("RETURNING clause not yet supported", src/storage/postgres_delete.cpp).
- * pg_regress cte_on_dml sends such a WITH to DuckDB directly and fails once
- * the pin accepts it.
+ * v2.0.1 would run the entry's write through the pglocal attachment, a second
+ * connection to PostgreSQL, so the write would not see rows the caller's
+ * transaction wrote, and the rest of that transaction would not see the write.
  */
 static void
 reject_cold_modifying_cte(Query *query, const char *vname)
@@ -4391,7 +4385,7 @@ reject_cold_modifying_cte(Query *query, const char *vname)
         ereport(ERROR,
                 (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                  errmsg("a cold-tier write on \"%s\" cannot use a data-modifying WITH query", vname),
-                 errdetail("The cold tier runs the statement in DuckDB, where a WITH query must be a SELECT."),
+                 errdetail("The cold tier runs the statement in DuckDB, which would run the WITH query's write outside this transaction."),
                  errhint("Run the WITH query's write as a separate statement.")));
 }
 

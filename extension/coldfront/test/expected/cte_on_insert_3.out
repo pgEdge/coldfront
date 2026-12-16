@@ -221,7 +221,7 @@ CREATE TABLE public.staging (id int, ts timestamptz, status text);
 WITH moved AS (DELETE FROM public.staging RETURNING id, ts, status)
 INSERT INTO public.iceplain SELECT id, ts, status FROM moved;
 ERROR:  a cold-tier write on "iceplain" cannot use a data-modifying WITH query
-DETAIL:  The cold tier runs the statement in DuckDB, where a WITH query must be a SELECT.
+DETAIL:  The cold tier runs the statement in DuckDB, which would run the WITH query's write outside this transaction.
 HINT:  Run the WITH query's write as a separate statement.
 -- Cleanup.
 DELETE FROM coldfront.tiered_views;
