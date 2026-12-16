@@ -2948,6 +2948,36 @@ EOSQL
     # The crossing row's new value is applied exactly once, not re-applied by the
     # in-place stay-hot UPDATE after it is inserted into the heap.
     assert_eq "row-dependent cold→hot move applies the new value exactly once" "true" "$(extract DBL_ONCE "$O")"
+    # TC-300: a cross-tier move that waits for its claim behind another cold
+    # writer reads the cold table once it holds the claim, so it moves its row
+    # from the table that writer committed. The server ends either session's
+    # statement after 60 s, and timeout ends its client after 70 s.
+    q "$HOST" "INSERT INTO events (ts, status, data) VALUES
+                 (date_trunc('month',now()) - interval '4 months' + interval '10 days','move_wait','{}'),
+                 (date_trunc('month',now()) - interval '4 months' + interval '10 days','move_held','{}');" >/dev/null
+    local bq=(timeout 70 docker exec -i -e PGUSER="$CF_DBUSER" -e PGDATABASE="$CF_DBNAME"
+              -e PGOPTIONS="-c statement_timeout=60s" "$HOST" "$CF_PSQL" -tA)
+    "${bq[@]}" >/dev/null 2>&1 <<'SQL' &
+SET application_name = 'cf_tc300_writer';
+BEGIN;
+UPDATE events SET status = 'move_held_done' WHERE status = 'move_held';
+SELECT pg_sleep(6);
+COMMIT;
+SQL
+    local w=$! i open after mw
+    local asleep="SELECT count(*) FROM pg_stat_activity WHERE application_name = 'cf_tc300_writer' AND wait_event = 'PgSleep';"
+    for i in $(seq 1 40); do
+        [ "$(q "$HOST" "$asleep")" = 1 ] && break
+        sleep 0.25
+    done
+    open=$(q "$HOST" "$asleep")
+    mw=$("${bq[@]}" -c "UPDATE events SET ts = date_trunc('month',now()) - interval '1 month' + interval '10 days' WHERE status='move_wait';" </dev/null 2>&1 || true)
+    after=$(q "$HOST" "$asleep")
+    wait "$w"
+    assert_eq "TC-300: the other cold write was open, holding the claim, when the move started" 1 "$open"
+    assert_eq "TC-300: the move returned after that write's hold, so it waited for the claim" 0 "$after"
+    assert_eq "TC-300: the move that waited moved its row to the hot heap, beside the other write's change" "1|1|" \
+        "$(q "$HOST" "SELECT (SELECT count(*) FROM _events WHERE status='move_wait') || '|' || (SELECT count(*) FROM events WHERE status='move_held_done');")|$(sed -n '/ERROR/{p;q}' <<<"$mw")"
     # A move whose target hot ts has no pre-made partition is rejected cleanly,
     # naming the view, and must not leak the internal _events heap name in any form.
     local np; np=$(q_may "$HOST" "UPDATE events SET ts = now() + interval '20 years' WHERE status='move_c2h';")
