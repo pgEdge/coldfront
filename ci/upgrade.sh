@@ -123,7 +123,7 @@ WITH gone AS (DELETE FROM stage RETURNING id) INSERT INTO events (id, ts, note) 
 SELECT string_agg(note, ',' ORDER BY id) FROM events;
 SQL
 )"
-assert_eq "upgrade: the server loaded this image's duckdb-iceberg" "1" \
-    "$(dc exec -T db sh -c 'sha256sum "$PGDATA/pg_duckdb/extensions/$COLDFRONT_DUCKDB_VERSION/$COLDFRONT_DUCKDB_PLATFORM/iceberg.duckdb_extension" /opt/coldfront/iceberg/iceberg.duckdb_extension | cut -d" " -f1 | sort -u | wc -l')"
+assert_eq "upgrade: the server loaded this image's duckdb-iceberg" "same" \
+    "$(dc exec -T db sh -c 'a=$(sha256sum < "$PGDATA/pg_duckdb/extensions/$COLDFRONT_DUCKDB_VERSION/$COLDFRONT_DUCKDB_PLATFORM/iceberg.duckdb_extension") && b=$(sha256sum < /opt/coldfront/iceberg/iceberg.duckdb_extension) && [ "$a" = "$b" ] && echo same')"
 
 summary
