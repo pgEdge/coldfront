@@ -444,18 +444,18 @@ jobs:
                   CLI_ARCH: ${{ matrix.arch == 'arm64' && 'arm64' || 'amd64' }}
               run: |
                   set -uo pipefail
-                  CLI_URL="https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb_cli-linux-${CLI_ARCH}.zip"
+                  CLI_URL="https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb-cli-linux-${CLI_ARCH}.tar.gz"
                   echo "Engine CLI: $CLI_URL"
                   pass=0; fail=0
                   for img in $(jq -r '.[]' <<<"$RPM_IMAGES") $(jq -r '.[]' <<<"$DEB_IMAGES"); do
                       echo "###### $img ######"
                       cid=$(docker run -d -v "$PWD/ext:/ext:ro" "$img" sleep 600) || { echo "  run failed"; fail=$((fail+1)); continue; }
                       docker exec "$cid" bash -c '
-                          if command -v dnf >/dev/null 2>&1; then dnf install -y --setopt=install_weak_deps=False libstdc++ unzip tar >/dev/null 2>&1;
-                          else export DEBIAN_FRONTEND=noninteractive; apt-get update >/dev/null 2>&1; apt-get install -y libstdc++6 unzip ca-certificates curl >/dev/null 2>&1; fi'
+                          if command -v dnf >/dev/null 2>&1; then dnf install -y --setopt=install_weak_deps=False libstdc++ gzip tar >/dev/null 2>&1;
+                          else export DEBIAN_FRONTEND=noninteractive; apt-get update >/dev/null 2>&1; apt-get install -y libstdc++6 gzip tar ca-certificates curl >/dev/null 2>&1; fi'
                       docker exec -e CLI_URL="$CLI_URL" "$cid" bash -c '
                           cd /root
-                          curl -sSL -o cli.zip "$CLI_URL" && unzip -o -q cli.zip && chmod +x ./duckdb || { echo "  CLI fetch failed"; exit 3; }
+                          curl -sSL -o cli.tar.gz "$CLI_URL" && tar xzf cli.tar.gz && chmod +x ./duckdb || { echo "  CLI fetch failed"; exit 3; }
                           # allow_unsigned_extensions is a STARTUP setting -> -unsigned flag.
                           # Load in dependency order (iceberg needs avro registered first).
                           out=$(./duckdb -unsigned -c "LOAD '"'"'/ext/avro.duckdb_extension'"'"'; LOAD '"'"'/ext/iceberg.duckdb_extension'"'"'; LOAD '"'"'/ext/azure.duckdb_extension'"'"'; LOAD '"'"'/ext/postgres_scanner.duckdb_extension'"'"'; SELECT '"'"'ALL_LOADED'"'"';" 2>&1)
