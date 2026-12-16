@@ -20,7 +20,7 @@
 #
 #      The duckdb-extensions are BUILD-ONCE per arch: build-duckdb-ext compiles
 #      them a single time on manylinux_2_28 (glibc 2.28 baseline → portable to
-#      every supported distro), verify-duckdb-ext then LOADs all four in the real
+#      every supported distro), verify-duckdb-ext then LOADs each one in the real
 #      DuckDB engine on every distro as a gate, and the per-distro package-ext-*
 #      cells only repackage those verified binaries (no recompile).
 #   3. Push RPMs to dnf.pgedge.com and DEBs to apt.pgedge.com, back up to S3,
@@ -409,7 +409,7 @@ jobs:
                   retention-days: 7
 
     # =========================================================================
-    # GATE: load all four extensions in the real DuckDB engine on EVERY supported
+    # GATE: load every extension in the real DuckDB engine on EVERY supported
     # distro (per arch). A clean LOAD proves every dependency — system libs and the
     # DuckDB ABI — resolves. Packaging waits on this; if any distro fails to load,
     # the extensions are not published.
@@ -458,8 +458,8 @@ jobs:
                           curl -sSL -o cli.tar.gz "$CLI_URL" && tar xzf cli.tar.gz && chmod +x ./duckdb || { echo "  CLI fetch failed"; exit 3; }
                           # allow_unsigned_extensions is a STARTUP setting -> -unsigned flag.
                           # Load in dependency order (iceberg needs avro registered first).
-                          out=$(./duckdb -unsigned -c "LOAD '"'"'/ext/avro.duckdb_extension'"'"'; LOAD '"'"'/ext/iceberg.duckdb_extension'"'"'; LOAD '"'"'/ext/azure.duckdb_extension'"'"'; LOAD '"'"'/ext/postgres_scanner.duckdb_extension'"'"'; SELECT '"'"'ALL_LOADED'"'"';" 2>&1)
-                          if echo "$out" | grep -q ALL_LOADED; then echo "  ==> all 4 loaded"; exit 0
+                          out=$(./duckdb -unsigned -c "LOAD '"'"'/ext/httpfs.duckdb_extension'"'"'; LOAD '"'"'/ext/avro.duckdb_extension'"'"'; LOAD '"'"'/ext/iceberg.duckdb_extension'"'"'; LOAD '"'"'/ext/azure.duckdb_extension'"'"'; LOAD '"'"'/ext/postgres_scanner.duckdb_extension'"'"'; SELECT '"'"'ALL_LOADED'"'"';" 2>&1)
+                          if echo "$out" | grep -q ALL_LOADED; then echo "  ==> all loaded"; exit 0
                           else echo "  ==> LOAD FAILED"; echo "$out" | sed "s/^/      /" | head -10; exit 1; fi
                       ' && { echo "  PASS: $img"; pass=$((pass+1)); } || { echo "  FAIL: $img"; fail=$((fail+1)); }
                       docker rm -f "$cid" >/dev/null 2>&1
