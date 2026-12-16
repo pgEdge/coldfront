@@ -18,7 +18,7 @@ catalog, the object store, and the archiver:
 
 ```text
 ┌──────────────────────────────────────────────────────────┐
-│  PostgreSQL 16/17/18 + pg_duckdb + coldfront extensions   │
+│  PostgreSQL 16/17/18/19 + pg_duckdb + coldfront extensions│
 │                                                           │
 │  _events (renamed partitioned table, hot data)            │
 │  ├── p_2026_03  (hot, native heap)                        │

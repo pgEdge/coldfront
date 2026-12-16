@@ -35,7 +35,7 @@ topics:
 
 The stack includes the following services:
 
-- PostgreSQL 16, 17, or 18 with the pg_duckdb and `coldfront` extensions.
+- PostgreSQL 16, 17, 18, or 19 with the pg_duckdb and `coldfront` extensions.
 - SeaweedFS, a local S3-compatible object store standing in for a real cloud
   bucket.
 - Lakekeeper, the Iceberg REST catalog that tracks table metadata and file
