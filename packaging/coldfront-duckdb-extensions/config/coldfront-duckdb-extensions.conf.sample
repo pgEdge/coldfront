@@ -3,7 +3,7 @@
 # =============================================================================
 #
 # This package installs the patched DuckDB extensions (iceberg, avro, azure,
-# postgres_scanner) under:
+# postgres_scanner) and DuckDB's httpfs extension under:
 #
 #     /usr/lib/pgedge/coldfront/duckdb-extensions/v<duckdb-version>/linux_<arch>/
 #

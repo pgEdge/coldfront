@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build-extensions.sh — build the 4 patched ColdFront DuckDB extensions ONCE and
+# build-extensions.sh — build ColdFront's DuckDB extensions ONCE and
 # stage them into <output-dir>. Arch-aware (linux_amd64 / linux_arm64), toolchain-
 # agnostic: the CALLER installs the compiler/build tools (a modern C++ toolchain —
 # gcc >= 14 — plus cmake/ninja/perl/vcpkg prerequisites). It is invoked:
@@ -50,6 +50,10 @@ git -C "${BUILD_ROOT}/vcpkg" checkout "${VCPKG_REF}"
 # in the repo's docker/ dir; the patches are the base recipe's iceberg and
 # postgres_scanner ones.
 cp "${CWD}/docker/iceberg-azure-extension-config-v20.cmake" "$ICE/extension_config.cmake"
+# httpfs, at the ref this DuckDB pins. pg_duckdb's package build loads httpfs as
+# an extension file and installs none, and the package configuration turns
+# DuckDB's extension downloads off.
+cat "$ICE/duckdb/.github/config/extensions/httpfs.cmake" >> "$ICE/extension_config.cmake"
 bash "${CWD}/packaging/apply-base-patches.sh" iceberg "$ICE"
 bash "${CWD}/packaging/apply-base-patches.sh" postgres_scanner "$ICE/duckdb/.github/patches/extensions/postgres_scanner"
 
@@ -77,7 +81,7 @@ echo "Building extensions (make release)..."
 
 echo "Staging built extensions → ${OUT_DIR}"
 mkdir -p "$OUT_DIR"
-for e in iceberg avro azure postgres_scanner; do
+for e in iceberg avro azure postgres_scanner httpfs; do
     cp "${ICE}/build/release/extension/${e}/${e}.duckdb_extension" "$OUT_DIR/"
 done
 echo "Done. Built for ${DUCKDB_PLATFORM} (DuckDB v${DUCKDB_VERSION}):"

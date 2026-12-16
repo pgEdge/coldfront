@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# common.sh - ColdFront DuckDB extensions (iceberg, avro, azure, postgres_scanner).
+# common.sh - ColdFront DuckDB extensions (iceberg, avro, azure, postgres_scanner, httpfs).
 #
 # PG-INDEPENDENT, arch+distro-keyed. Built from the patched duckdb-iceberg tree
 # against DuckDB ${DUCKDB_VERSION} and placed under
