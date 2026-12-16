@@ -172,7 +172,7 @@ if [ -f /opt/coldfront/iceberg/iceberg.duckdb_extension ]; then
 fi
 
 # The DuckDB secret file lives in the container's writable layer, so at every
-# start, once the server accepts connections, write it if it is absent.
+# start, once the server accepts connections, write it from the stored row.
 PATH="$PGBIN:$PATH" PGUSER=coldfront PGDATABASE=coldfront \
     /usr/local/bin/coldfront-materialize-secret.sh &
 
