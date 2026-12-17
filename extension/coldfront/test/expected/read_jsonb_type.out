@@ -17,8 +17,8 @@ CREATE EXTENSION IF NOT EXISTS coldfront;
 SET TIME ZONE 'UTC';
 SET coldfront.warehouse = '';
 SET coldfront.lakekeeper_endpoint = '';
--- Without coldfront's alias, pg_duckdb (c04e6a2) hands a jsonb cast to DuckDB
--- (v1.5.4) under a name DuckDB has no type for. This session has read no
+-- Without coldfront's alias, pg_duckdb (v1.2.3) hands a jsonb cast to DuckDB
+-- (v2.0.1) under a name DuckDB has no type for. This session has read no
 -- registered view yet, so the alias is absent. The read fails for as long as
 -- coldfront._ensure_jsonb_alias is needed.
 SELECT r['j']::jsonb AS j FROM duckdb.query($$ SELECT '{"a": 1}'::JSON AS j $$) r;
@@ -26,7 +26,7 @@ ERROR:  (PGDuckDB/CreatePlan) Prepared query returned an error: Catalog Error: T
 Did you mean "blob"?
 
 LINE 1: SELECT (r.j)::jsonb AS j FROM system.main.query(' SELECT ''{"a": 1}''...
-                      ^
+                      ^^^^^
 -- Rows 1 and 3 are one document written in two key orders and spacings. Rows 7
 -- and 8 are one number written with and without a fractional zero. Rows 9 and 10
 -- are two decimals that differ only past the 17th significant digit.
@@ -339,25 +339,6 @@ HINT:  Write the join condition with ON.
 SELECT count(*) FROM public.jdocs a NATURAL JOIN public._jdocs b;
 ERROR:  coldfront: a join USING a jsonb column is not supported on a tiered or decoupled view
 HINT:  Write the join condition with ON.
--- pg_duckdb (c04e6a2) alone loses rows of a join on a jsonb key: it hands the
--- min/max filter DuckDB derives from the key, taken in text order, to the
--- PostgreSQL scan, which applies jsonb's ordering. _jdocs is a heap table no view
--- is registered for, so coldfront leaves the read to it. The two counts differ
--- for as long as pg_duckdb does that.
-SET duckdb.force_execution = true;
-SELECT count(*) AS pg_duckdb_alone FROM public._jdocs a JOIN public._jdocs b ON a.doc = b.doc;
- pg_duckdb_alone 
------------------
-               6
-(1 row)
-
-RESET duckdb.force_execution;
-SELECT count(*) AS postgresql FROM public._jdocs a JOIN public._jdocs b ON a.doc = b.doc;
- postgresql 
-------------
-         13
-(1 row)
-
 -- (D) Values built in the query are refused in a comparison: two aggregates, bare
 -- and through the cast, and a built object.
 SELECT (SELECT jsonb_agg(name ORDER BY id) FROM public.jdocs)
@@ -560,7 +541,7 @@ SELECT name, generic_plans, custom_plans FROM pg_prepared_statements WHERE name 
 
 DEALLOCATE by_doc;
 DEALLOCATE by_doc_heap;
--- pg_duckdb (c04e6a2) alone cannot take a jsonb parameter, which is why coldfront
+-- pg_duckdb (v1.2.3) alone cannot take a jsonb parameter, which is why coldfront
 -- folds one into the read (param_needs_value_walker) and plans each execution
 -- from its value. The statement fails for as long as that is needed.
 SET duckdb.force_execution = true;
@@ -708,10 +689,10 @@ END $$;
 NOTICE:  received: doc=jsonb cast=jsonb arrow=jsonb object=jsonb
 NOTICE:  received: jsonb_agg=jsonb json_agg=json
 NOTICE:  received: array_agg=jsonb[] array_agg_arrow=jsonb[]
--- pg_duckdb (c04e6a2) alone returns a jsonb column as json: _jdocs is a heap
--- table no view is registered for, so coldfront leaves the read to it. The read
--- returns json for as long as coldfront's cast above the scan (cf_return_jsonb)
--- is needed.
+-- pg_duckdb (1.2.3) casts each result column of a read it runs to the type
+-- PostgreSQL derived for it, which is what returns a jsonb column as jsonb from
+-- every read above: _jdocs is a heap table no view is registered for, so
+-- coldfront leaves the read to pg_duckdb alone.
 SET duckdb.force_execution = true;
 DO $$
 DECLARE r record;
@@ -719,7 +700,7 @@ BEGIN
   SELECT doc INTO r FROM public._jdocs WHERE id = 1;
   RAISE NOTICE 'pg_duckdb alone returns: %', pg_typeof(r.doc);
 END $$;
-NOTICE:  pg_duckdb alone returns: json
+NOTICE:  pg_duckdb alone returns: jsonb
 RESET duckdb.force_execution;
 RESET duckdb.unsafe_allow_execution_inside_functions;
 CREATE TABLE public.jdocs_copy AS SELECT id, doc FROM public.jdocs;
@@ -886,8 +867,7 @@ HINT:  This statement runs in DuckDB, which compares the jsonb they hold by its 
 SELECT id FROM public.jdocs WHERE ARRAY[doc] = ANY (SELECT ARRAY['{"k": 2}'::jsonb]);
 ERROR:  coldfront: = on an array or a row that holds jsonb is not supported on a tiered or decoupled view
 HINT:  This statement runs in DuckDB, which compares the jsonb they hold by its text. Compare the jsonb values one by one.
--- A scroll cursor reads the rows in both directions, and its EXPLAIN runs with
--- the cast above the scan.
+-- A scroll cursor reads the rows in both directions, and its EXPLAIN runs.
 BEGIN;
 DECLARE jc SCROLL CURSOR FOR SELECT id, doc FROM public.jdocs ORDER BY id;
 DECLARE hc SCROLL CURSOR FOR SELECT id, doc FROM public._jdocs ORDER BY id;

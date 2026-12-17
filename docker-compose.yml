@@ -1,4 +1,4 @@
-# ColdFront — end-user / evaluation stack (single node, DuckDB 1.5.x).
+# ColdFront — end-user / evaluation stack (single node, DuckDB 2.0.1).
 #
 # Your cold store is whatever you already have. Pick ONE:
 #
@@ -13,7 +13,7 @@
 #
 # Host ports are PUBLISHED (Postgres 5432, Lakekeeper 8181, + SeaweedFS 8333 under
 # the profile) so the documented setup (`curl localhost:8181/...`, `psql -h
-# localhost`) works directly from your machine. Reuses the same 1.5.x app image as
+# localhost`) works directly from your machine. Reuses the same app image as
 # CI (docker/Dockerfile.duckdb15) but is otherwise independent.
 #
 # NB: for a cloud warehouse credential, use long-term S3 keys — SSO/temporary
@@ -40,6 +40,10 @@ services:
       # Host port is overridable so a local Postgres on 5432 doesn't collide:
       #   COLDFRONT_PG_PORT=55432 docker compose up -d --build
       - "${COLDFRONT_PG_PORT:-5432}:5432"   # psql -h localhost -p $COLDFRONT_PG_PORT -U coldfront -d coldfront
+    volumes:
+      # The database lives in this volume, so a container that an upgrade or a
+      # configuration change recreates keeps it.
+      - pgdata:/var/lib/pgsql/${PG_MAJOR:-18}/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U coldfront"]
       interval: 3s
@@ -102,3 +106,6 @@ services:
       timeout: 5s
       retries: 20
       start_period: 30s
+
+volumes:
+  pgdata:

@@ -31,16 +31,29 @@ tables:
   `postgres` style unless a positive field follows a negative one; it refuses
   the `sql_standard` and `iso_8601` styles. Set `IntervalStyle` to
   `postgres_verbose` in a session whose reads spell out such an interval.
-- Cross-tier isolation differs from PG-native isolation. The cold tier keeps
-  one Iceberg snapshot for the whole transaction, even at READ COMMITTED, so a
-  commit by another session after the transaction's first cold read stays
-  invisible until the transaction ends. The hot tier follows PostgreSQL's own
-  isolation level, so at READ COMMITTED a later statement can see new hot rows
-  but not new cold ones. Within one transaction, a read of a tiered or
-  decoupled table sees the transaction's own writes on both tiers. The held
-  snapshot is also why the compactor's `--expire-older-than` must stay longer
-  than the longest transaction that reads the table (see
+- Cross-tier isolation differs from PG-native isolation. The cold tier reads
+  a table as it was when the transaction first reads it, and keeps that state
+  until the transaction ends, at every isolation level: a commit by another
+  session after that read stays invisible to the transaction. A cold table
+  that the transaction first reads later shows the commits made until that
+  read, so at REPEATABLE READ and SERIALIZABLE two cold tables can be read as
+  of different points in the transaction. The hot tier follows PostgreSQL's
+  own isolation level, so at READ COMMITTED a later statement can see new hot
+  rows but not new cold rows of a table that the transaction has read. Within
+  one transaction, a read of a tiered or decoupled table sees the
+  transaction's own writes on both tiers. The held state is also why the
+  compactor's `--expire-older-than` must stay longer than the longest
+  transaction that reads the table (see
   [Compacting the Cold Tier](compaction.md)).
+- A cold write in a transaction block that has already read the same cold
+  table works from the state that the transaction read. A cold `DELETE` then
+  fails at `COMMIT`, with an error that asks for the `DELETE` to be run again,
+  when another session committed to the table after that read; run the
+  transaction again. A cold `UPDATE` or `MERGE` of a row that another session
+  changed after that read stores both versions of the row. Run such a write
+  as its own statement, or in a transaction block that has not read the
+  table: the write then reads the table after it takes the table's claim, and
+  sees every committed change.
 - One transaction block cannot hold both a PostgreSQL write and a cold-tier
   write unless `duckdb.unsafe_allow_mixed_transactions` is on. pg_duckdb
   refuses the pair ("Writing to DuckDB and Postgres tables in the same
@@ -119,11 +132,11 @@ tables:
   them), and a cross-tier move cannot be a `WITH` entry. A statement may write
   a tiered view once, and the nested write may not have a `WITH` clause of
   its own. On a decoupled view the source runs in DuckDB, so a `WITH` entry
-  that modifies data is refused (DuckDB 1.5 has no data-modifying `WITH`), and
-  a nested `INSERT` may not read another `WITH` entry. A statement that holds
-  a nested write and also reads a tiered view runs in DuckDB as a whole, and
-  pg_duckdb refuses it ("DuckDB does not support modifying CTEs"); read the
-  hot table, or split the statement.
+  that modifies data is refused (DuckDB would run its write outside the
+  transaction), and a nested `INSERT` may not read another `WITH` entry. A
+  statement that holds a nested write and also reads a tiered view runs in
+  DuckDB as a whole, and pg_duckdb refuses it ("DuckDB does not support
+  modifying CTEs"); read the hot table, or split the statement.
 - `MERGE INTO <view>`, on PostgreSQL 17 and later (16 allows `MERGE` on tables
   alone), runs on the tier its `ON` condition bounds the partition column to
   (`AND t.ts >= '<cutoff>'` for the hot tier, `AND t.ts < '<cutoff>'` for the
@@ -134,8 +147,7 @@ tables:
   hot `MERGE` refuses a row below the cutoff, a cold one a row at or after it;
   insert such rows with `INSERT`, which splits them. A cold `INSERT` action
   must give the identity column a value (`OVERRIDING SYSTEM VALUE` for a
-  `GENERATED ALWAYS` one), a cold `MERGE` cannot return rows and runs one
-  `UPDATE` or `DELETE` action per statement (duckdb-iceberg's limit), and a
+  `GENERATED ALWAYS` one), a cold `MERGE` cannot return rows, and a
   `WHEN NOT MATCHED BY SOURCE` action must bound the same tier in its own
   condition. A `MERGE` that sets the partition column is refused (run the
   change as an `UPDATE`), as is one on a table with a clustered vector column
@@ -146,7 +158,7 @@ tables:
   fails with an error, because the cold rows in Iceberg would stay visible
   through the view.
 - A table or column with a cold tier cannot have a name that PostgreSQL leaves
-  unquoted but DuckDB parses as a keyword. With DuckDB 1.5.4 those names are
+  unquoted but DuckDB parses as a keyword. With DuckDB 2.0.1 those names are
   `anti`, `asof`, `at`, `by`, `describe`, `glob`, `lambda`, `pivot`,
   `pivot_longer`, `pivot_wider`, `positional`, `qualify`, `semi`, `show`,
   `summarize`, `unpack` and `unpivot`. pg_duckdb passes a table or column name

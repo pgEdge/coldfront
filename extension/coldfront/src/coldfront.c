@@ -45,7 +45,6 @@
 #include "postgres.h"
 
 #include <ctype.h>
-#include <sys/stat.h>
 
 #include "access/attnum.h"
 #include "access/relation.h"
@@ -89,9 +88,7 @@
 #include "parser/parse_type.h"
 #include "parser/parsetree.h"
 #include "rewrite/rewriteHandler.h"
-#include "storage/fd.h"
 #include "storage/proc.h"
-#include "storage/procarray.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
@@ -228,7 +225,7 @@ collect_cold_params(Query *query, ColdParamSet *ps)
  * Once-per-session guard: the Iceberg 'ice' catalog is attached lazily on the
  * first query that touches a registered tiered view (read OR write), via
  * ensure_ice_attached_once().  The single, version-agnostic attach path
- * (works on PG 16/17/18).  Reset on transaction
+ * (works on PG 16 to 19).  Reset on transaction
  * ABORT (coldfront_xact_callback): a lazy ATTACH runs inside the user's
  * transaction, so an abort rolls the DuckDB ATTACH back.
  */
@@ -289,6 +286,18 @@ static bool  coldfront_async_downgrade_warned = false;
 
 static post_parse_analyze_hook_type prev_post_parse_analyze_hook = NULL;
 static planner_hook_type            prev_planner_hook            = NULL;
+
+/* PostgreSQL 19 passes the planner hook the EXPLAIN state as a last argument,
+ * and the parse-analyze hook a const JumbleState. */
+#if PG_VERSION_NUM >= 190000
+#define CF_PLANNER_ES_PARAM , ExplainState *es
+#define CF_PLANNER_ES       , es
+#define CF_JUMBLE_CONST     const
+#else
+#define CF_PLANNER_ES_PARAM
+#define CF_PLANNER_ES
+#define CF_JUMBLE_CONST
+#endif
 
 /* Previous ProcessUtility_hook (pg_duckdb's, since coldfront loads after it). */
 static ProcessUtility_hook_type prev_process_utility_hook = NULL;
@@ -895,10 +904,9 @@ static const CfSubst cf_write_subst[] = {
     { "::vector",                      "::FLOAT[]",     true  },
     { "::halfvec",                     "::FLOAT[]",     true  },
     /* The read rewrite calls DuckDB's JSON functions through pg_duckdb's
-     * declarations, whose argument type is pg_duckdb's json type; DuckDB knows
-     * that type by its own name only. PostgreSQL 17 and later quote the name. */
-    { "::duckdb.\"json\"",             "::json",        false },
-    { "::duckdb.json",                 "::json",        false },
+     * declarations, whose argument type is pg_duckdb's duckdb.any_json; DuckDB
+     * knows that type as json. */
+    { "::duckdb.any_json",             "::json",        false },
     { "jsonb_build_array(",            "json_array(",   false },
     { "to_jsonb(",                     "to_json(",      false },
 };
@@ -1529,17 +1537,14 @@ cf_json_operator(Oid funcid, Oid opno, List *args, Oid restype, bool defer)
 /*
  * DuckDB compares two JSON values as text. A stored document reaches it in the
  * text PostgreSQL renders a jsonb in: a cold write stores that text, and pg_duckdb
- * (c04e6a2) reads a PostgreSQL table's jsonb through JsonbToCString. A constant or
+ * (v1.2.3) reads a PostgreSQL table's jsonb through JsonbToCString. A constant or
  * a parameter reaches it in the same rendering, through jsonb's output function.
  * A value DuckDB computes (-> or #> of a document, a built object) is in its own
  * compact rendering, with a decimal read as a double, so it never matches the
- * other as text. pg_duckdb also hands the min/max filter DuckDB derives from a
- * join key to a PostgreSQL scan, which applies jsonb's ordering to bounds taken in
- * text order and loses rows; DuckDB (v1.5.4) derives that filter only from a plain
- * column or one under an integer cast. So a jsonb comparison compares f(x) of each
- * operand: x::text where both operands are in PostgreSQL's rendering
- * (cf_jsonb_rendered), and DuckDB's json(x), which renders both sides one way,
- * where either is not. Both forms make a join key an expression:
+ * other as text. So a jsonb comparison compares f(x) of each operand: x::text
+ * where both operands are in PostgreSQL's rendering (cf_jsonb_rendered), and
+ * DuckDB's json(x), which renders both sides one way, where either is not. Either
+ * form leaves no jsonb operator for the refusal of those (cf_refuse_jsonb_func):
  *   l = r, l <> r            f(l) = f(r), f(l) <> f(r)
  *   l IS DISTINCT FROM r     f(l) IS DISTINCT FROM f(r)
  *   NULLIF(l, r)             NULLIF(f(l), f(r))::jsonb
@@ -1691,15 +1696,17 @@ cf_jsonb_rendered(Node *e, List *qs, bool sorted)
                     return false;
             return true;
         case RTE_CTE:
-            /* The CTE is in the WITH list of the query ctelevelsup levels up. */
-            at = list_copy_tail(at, rte->ctelevelsup);
-            foreach(lc, sorted && at != NIL ? ((Query *) linitial(at))->cteList : NIL)
-                if (strcmp(lfirst_node(CommonTableExpr, lc)->ctename, rte->ctename) == 0)  /* nosemgrep */
-                    sub = (Query *) lfirst_node(CommonTableExpr, lc)->ctequery;
-            /* FALLTHROUGH */
         case RTE_SUBQUERY:
             if (rte->rtekind == RTE_SUBQUERY)
                 sub = rte->subquery;
+            else
+            {
+                /* The CTE is in the WITH list of the query ctelevelsup levels up. */
+                at = list_copy_tail(at, rte->ctelevelsup);
+                foreach(lc, sorted && at != NIL ? ((Query *) linitial(at))->cteList : NIL)
+                    if (strcmp(lfirst_node(CommonTableExpr, lc)->ctename, rte->ctename) == 0)  /* nosemgrep */
+                        sub = (Query *) lfirst_node(CommonTableExpr, lc)->ctequery;
+            }
             if (sub == NULL || sub->commandType != CMD_SELECT || sub->setOperations != NULL ||
                 (t = get_tle_by_resno(sub->targetList, v->varattno)) == NULL)
                 return false;
@@ -2468,7 +2475,7 @@ find_dml_prefix(const char *orig_sql, const char *search_unqual,
 /* A GUC nest level under ISO dates, PostgreSQL's verbose intervals and floats
  * at full precision, so text rendered inside it reads as the same value in
  * DuckDB and in another session whatever this session's DateStyle,
- * IntervalStyle and extra_float_digits. DuckDB v1.5.4 reads the verbose style
+ * IntervalStyle and extra_float_digits. DuckDB v2.0.1 reads the verbose style
  * whatever the signs of an interval's fields, and refuses the '+' the postgres
  * style puts before a positive field that follows a negative one (pg_regress
  * cold_render_canonical). The caller closes the level with
@@ -3050,12 +3057,12 @@ cf_refuse_wide_numeric_array(int digits)
  * A constant of a cold write whose PostgreSQL text DuckDB does not read, in a
  * form DuckDB reads.
  *
- * PostgreSQL spells a bytea constant '\x0102ff', which DuckDB v1.5.4 reads as
+ * PostgreSQL spells a bytea constant '\x0102ff', which DuckDB v2.0.1 reads as
  * the byte 01 and the characters 02ff. The constant goes as text with every
  * byte escaped, '\x01\x02\xFF', cast to bytea.
  *
  * PostgreSQL spells a numeric constant with no typmod '-1.23456'::numeric when
- * it is negative or has no decimal point, and DuckDB v1.5.4 reads numeric with
+ * it is negative or has no decimal point, and DuckDB v2.0.1 reads numeric with
  * no typmod as DECIMAL(18,3): it rounds the value to three places, and refuses
  * one of 16 digits or more before the point. The constant takes the narrowest
  * typmod that holds its digits, numeric(P,S), with no digit counted for a 0
@@ -3069,8 +3076,7 @@ cf_refuse_wide_numeric_array(int digits)
  * PostgreSQL spells an array constant {1,2,3}, and DuckDB's cast from text to a
  * list takes [1,2,3]. A real[] constant, the type a vector column's view
  * exposes, goes as its text between brackets, cast back to real[]: one literal a
- * vector. DuckDB v1.5.4 takes 1.4 s to read 1,000 vectors of 1,024 elements
- * written that way and 11.7 s to read them as ARRAY[...] constructors.
+ * vector, where an ARRAY[...] constructor would be one constant an element.
  *
  * No other array's text is exact between brackets, because PostgreSQL leaves a
  * ] inside an element unquoted. Any other array becomes the ARRAY[...] of its
@@ -4337,18 +4343,19 @@ ensure_pg_attached_via_spi(void)
 
 /*
  * Refuse a RETURNING clause on any write that touches the cold tier. duckdb-iceberg
- * 5edc45f0 (the pinned build) refuses RETURNING on every Iceberg write: a
+ * f979b5b2 (the pinned build) refuses RETURNING on every Iceberg write: a
  * BinderException "RETURNING clause not yet supported for ..." from
  * src/execution/operator/iceberg_insert.cpp, iceberg_update.cpp and
- * iceberg_delete.cpp, and a NotImplementedException from
- * merge_into/iceberg_merge_into.cpp; and pg_duckdb's row-returning entry
- * point (duckdb.query) runs a SELECT alone. Without this refusal a dual write
- * would return its hot rows alone, a cold write a void internal row, a tiered
- * INSERT nothing. Hot-only DML keeps RETURNING (plain PostgreSQL DML); the
- * cold, dual, tiered-INSERT and cross-tier-move paths call this, so the
- * emitters behind them deparse a statement without RETURNING. The journey
- * check "duckdb-iceberg refuses RETURNING on an Iceberg write" sends such a
- * write to DuckDB directly and fails once the pin accepts it.
+ * iceberg_delete.cpp, and for a MERGE a NotImplementedException from DuckDB
+ * v2.0.1's Catalog::PlanMergeInto, which duckdb-iceberg's PlanMergeInto calls;
+ * and pg_duckdb's row-returning entry point (duckdb.query) runs a SELECT alone.
+ * Without this refusal a dual write would return its hot rows alone, a cold
+ * write a void internal row, a tiered INSERT nothing. Hot-only DML keeps
+ * RETURNING (plain PostgreSQL DML); the cold, dual, tiered-INSERT and
+ * cross-tier-move paths call this, so the emitters behind them deparse a
+ * statement without RETURNING. The journey check "duckdb-iceberg refuses
+ * RETURNING on an Iceberg write" sends such a write to DuckDB directly and
+ * fails once the pin accepts it.
  */
 static void
 reject_cold_returning(Query *query, const char *vname)
@@ -4363,15 +4370,9 @@ reject_cold_returning(Query *query, const char *vname)
 
 /*
  * Refuse a WITH entry that modifies data on a write that runs in DuckDB. DuckDB
- * 1.5.4 (the pinned build) has no data-modifying WITH: its parser takes only a
- * SELECT as an entry's body. DuckDB 2.0 (branch v2.0-cyanoptera) runs INSERT,
- * UPDATE and DELETE entries, so on it the WITH can ship whole, the entry's
- * write running through the pglocal attachment on the terms a source table
- * read has (committed rows, the attachment's role). That also needs
- * duckdb-postgres to return the rows of such a write, which it refuses
- * ("RETURNING clause not yet supported", src/storage/postgres_delete.cpp).
- * pg_regress cte_on_dml sends such a WITH to DuckDB directly and fails once
- * the pin accepts it.
+ * v2.0.1 would run the entry's write through the pglocal attachment, a second
+ * connection to PostgreSQL, so the write would not see rows the caller's
+ * transaction wrote, and the rest of that transaction would not see the write.
  */
 static void
 reject_cold_modifying_cte(Query *query, const char *vname)
@@ -4380,7 +4381,7 @@ reject_cold_modifying_cte(Query *query, const char *vname)
         ereport(ERROR,
                 (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                  errmsg("a cold-tier write on \"%s\" cannot use a data-modifying WITH query", vname),
-                 errdetail("The cold tier runs the statement in DuckDB, where a WITH query must be a SELECT."),
+                 errdetail("The cold tier runs the statement in DuckDB, which would run the WITH query's write outside this transaction."),
                  errhint("Run the WITH query's write as a separate statement.")));
 }
 
@@ -4944,7 +4945,7 @@ cf_maybe_inject_probe(Query *query)
  * reroute a provably-hot read to the heap (runs in plain PG). Otherwise the read
  * spans the cold tier: lazily attach
  * 'ice' (once per session) so the view body's read of ice.<ns>.<table> resolves
- * (the version-agnostic cold-read attach, PG 16/17/18), narrow a recognised
+ * (the version-agnostic cold-read attach, PG 16 to 19), narrow a recognised
  * similarity search to its probed clusters, and rewrite the spellings DuckDB (which
  * runs the whole view query) lacks into ones it accepts. The relkind check inside
  * query_reads_tiered_view keeps plain queries off the SPI path.
@@ -5749,144 +5750,6 @@ cf_dispatch_emit(Query *query, RangeTblEntry *rte, TieredViewInfo *info,
     return NULL;        /* unreachable */
 }
 
-/* ---------- DuckDB spill directory -------------------------------------- */
-
-/*
- * DuckDB names every spill file from a per-instance counter that starts at zero
- * (duckdb_temp_storage_<class>-<index>.tmp), and an instance being torn down
- * deletes each duckdb_temp_* file in its temp directory. Backends sharing one
- * duckdb.temporary_directory thus write the same paths and delete each other's
- * spills, so a backend takes a subdirectory of the configured path named after
- * its own PID. pg_duckdb reads the setting when it builds the instance and
- * refuses a later change, hence the parse-analyze hook: it sees the session's
- * first statement, ahead of any DuckDB planning.
- */
-#define CF_TEMP_DIR_GUC "duckdb.temporary_directory"
-
-/*
- * Unlink the spill files in one departed backend's directory, counting them and
- * the bytes they held. True when nothing is left in it. Any other entry belongs
- * to whoever put it there and keeps the directory.
- */
-static bool
-cf_drain_temp_dir(const char *path, int *nfiles, int64 *nbytes)
-{
-    DIR           *dir = AllocateDir(path);
-    struct dirent *de;
-    bool           drained = true;
-
-    if (dir == NULL)
-        return false;
-
-    while ((de = ReadDir(dir, path)) != NULL)
-    {
-        char       *file;
-        struct stat st;
-
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-            continue;
-        if (strncmp(de->d_name, "duckdb_temp_", sizeof("duckdb_temp_") - 1) != 0)
-        {
-            drained = false;
-            continue;
-        }
-        file = psprintf("%s/%s", path, de->d_name);
-        if (stat(file, &st) == 0)
-            *nbytes += (int64) st.st_size;
-        if (unlink(file) != 0)
-            drained = false;
-        else
-            (*nfiles)++;
-        pfree(file);
-    }
-    FreeDir(dir);
-    return drained;
-}
-
-/*
- * Reclaim the subdirectories of `base` named for a PID that no backend holds.
- * A directory whose PID is live belongs to a session that is still spilling.
- * Reclaiming a hard-killed backend's spills is the one case that touches real
- * data, so it is reported with what it freed and what it cost.
- */
-static void
-cf_reclaim_temp_dirs(const char *base)
-{
-    DIR           *dir    = AllocateDir(base);
-    TimestampTz    start  = GetCurrentTimestamp();
-    int            ndirs  = 0;
-    int            nfiles = 0;
-    int64          nbytes = 0;
-    struct dirent *de;
-
-    /* Nothing has spilled under this path yet. */
-    if (dir == NULL)
-        return;
-
-    while ((de = ReadDir(dir, base)) != NULL)
-    {
-        char *end;
-        long  pid = strtol(de->d_name, &end, 10);
-        char *path;
-
-        if (*end != '\0' || pid <= 0 || pid == (long) MyProcPid ||
-            BackendPidGetProc((int) pid) != NULL)
-            continue;
-
-        path = psprintf("%s/%s", base, de->d_name);
-        if (cf_drain_temp_dir(path, &nfiles, &nbytes) && rmdir(path) == 0)
-            ndirs++;
-        pfree(path);
-    }
-    FreeDir(dir);
-
-    if (nfiles > 0 || ndirs > 0)
-        ereport(LOG,
-                (errmsg("coldfront: reclaimed %d DuckDB spill %s (%d file(s), "
-                        INT64_FORMAT " bytes) under \"%s\" in %ld ms",
-                        ndirs, ndirs == 1 ? "directory" : "directories",
-                        nfiles, nbytes, base,
-                        TimestampDifferenceMilliseconds(start,
-                                                        GetCurrentTimestamp()))));
-}
-
-/*
- * Give this backend's DuckDB spills a directory of its own, reclaiming what
- * departed backends left under the configured path on the way. Runs once, on
- * the session's first statement, where pg_duckdb has yet to build its instance
- * and still reads this setting.
- *
- * PGC_S_OVERRIDE keeps the value off the transactional GUC stack, so it holds
- * for the session even if the transaction that set it rolls back. A session
- * that sets the path itself outranks that source and keeps what it asked for.
- * DEBUG3 leaves pg_duckdb's refusal (its instance already built) a log detail
- * rather than an error on an unrelated statement.
- */
-static void
-cf_own_duckdb_temp_dir(void)
-{
-    static bool  owned = false;
-    const char  *base;
-    char         pid[16];
-
-    /* A parallel worker runs on the leader's settings, this one included, and a
-     * GUC cannot be set inside a parallel operation at all. */
-    if (owned || IsInParallelMode())
-        return;
-
-    base = GetConfigOption(CF_TEMP_DIR_GUC, true, false);
-
-    /* No pg_duckdb in this backend, or DuckDB spills nowhere. */
-    if (base == NULL || base[0] == '\0')
-        return;
-
-    owned = true;
-    cf_reclaim_temp_dirs(base);
-    snprintf(pid, sizeof(pid), "%d", MyProcPid);
-    set_config_option(CF_TEMP_DIR_GUC, psprintf("%s/%s", base, pid),
-                      PGC_SUSET, PGC_S_OVERRIDE, GUC_ACTION_SET, true, DEBUG3, false);
-}
-
 /* ---------- hook -------------------------------------------------------- */
 
 /*
@@ -5906,7 +5769,7 @@ cf_own_duckdb_temp_dir(void)
  */
 static void
 coldfront_post_parse_analyze(ParseState *pstate, Query *query,
-                              JumbleState *jstate)
+                              CF_JUMBLE_CONST JumbleState *jstate)
 {
     TieredViewInfo   info, nested_info;
     char            *new_sql;
@@ -5921,10 +5784,6 @@ coldfront_post_parse_analyze(ParseState *pstate, Query *query,
     /* Chain to any previous hook first */
     if (prev_post_parse_analyze_hook)
         prev_post_parse_analyze_hook(pstate, query, jstate);
-
-    /* Any DuckDB query can spill, tiered or not, so this precedes the registry
-     * check below. */
-    cf_own_duckdb_temp_dir();
 
     /* Re-entrancy guard */
     if (coldfront_in_rewrite)
@@ -7014,7 +6873,7 @@ cf_collect_alter_actions(AlterTableStmt *at, StringInfoData *actions,
 
 /* ---- ALTER TABLE: MIRROR column-shape changes onto the cold tier. ----
  *
- * duckdb-iceberg (v1.5) implements Iceberg ALTER TABLE, so ADD/DROP COLUMN
+ * duckdb-iceberg implements Iceberg ALTER TABLE, so ADD/DROP COLUMN
  * and ALTER COLUMN TYPE evolve both tiers in one statement: PG runs the
  * hot-side ALTER, then coldfront._mirror_iceberg_alter issues the matching
  * Iceberg DDL (one bakery-serialized, claim-first catalog CAS) and the view
@@ -7683,7 +7542,7 @@ register_gucs(void)
  * of a table function (generate_series), so such a prepared tiered read fails to
  * plan, and a json operator the read rewrite kept for a parameter's value
  * (cf_json_operator) cannot reach DuckDB until it is rewritten. A jsonb parameter
- * cannot reach it at all: pg_duckdb (c04e6a2) has no DuckDB value for one and
+ * cannot reach it at all: pg_duckdb (v1.2.3) has no DuckDB value for one and
  * fails with "Could not convert Postgres parameter". The values are known here:
  * the plan cache hands the planner bound_params for every custom plan, and a
  * custom plan serves exactly that execution, so when a parameter is a jsonb or
@@ -7811,81 +7670,6 @@ fold_params_mutator(Node *node, void *ctx)
     return expression_tree_mutator(node, fold_params_mutator, ctx);
 }
 
-/* True for a plan that reads through pg_duckdb's scan node: the node alone, or
- * under the Material a scrollable cursor gets. */
-static bool
-cf_is_duckdb_plan(Plan *plan)
-{
-    if (plan != NULL && IsA(plan, Material))
-        plan = outerPlan(plan);
-    return plan != NULL && IsA(plan, CustomScan) &&
-           strcmp(((CustomScan *) plan)->methods->CustomName, "DuckDBScan") == 0;  /* nosemgrep */
-}
-
-/*
- * A read DuckDB runs returns a jsonb value as json, and a jsonb[] as json[]:
- * pg_duckdb (c04e6a2) maps DuckDB's JSON to json alone and its scan cannot
- * produce a jsonb. Where the query's column is jsonb or jsonb[], a Result node
- * above the scan casts it, so PostgreSQL receives the type the caller's SQL has.
- * The cast cannot sit in the scan's own target list: pg_duckdb describes the
- * scan's result by its scan tuple, so the column would still be json. A scroll
- * cursor's Material stays above the Result: EXPLAIN resolves a node's columns
- * through the plan below it, and only the scan resolves its own.
- */
-static void
-cf_return_jsonb(Query *parse, PlannedStmt *stmt)
-{
-    Plan     *top   = stmt->planTree;
-    Plan     *scan  = IsA(top, Material) ? outerPlan(top) : top;
-    List     *tlist = NIL;
-    ListCell *lq    = list_head(parse->targetList);
-    ListCell *lp;
-    bool      cast  = false;
-    Result   *res;
-
-    foreach(lp, scan->targetlist)
-    {
-        TargetEntry *pt  = lfirst_node(TargetEntry, lp);
-        Node        *col = (Node *) makeVarFromTargetEntry(OUTER_VAR, pt);
-        Oid          want;
-
-        while (lq != NULL && lfirst_node(TargetEntry, lq)->resjunk)
-            lq = lnext(parse->targetList, lq);
-        if (lq == NULL)
-            return;
-        want = exprType((Node *) lfirst_node(TargetEntry, lq)->expr);
-        if ((want == JSONBOID && exprType(col) == JSONOID) ||
-            (want == JSONBARRAYOID && exprType(col) == JSONARRAYOID))
-        {
-            col  = cf_cast_via_io(col, want);
-            cast = true;
-        }
-        tlist = lappend(tlist, makeTargetEntry((Expr *) col, pt->resno, pt->resname, false));
-        lq    = lnext(parse->targetList, lq);
-    }
-    if (!cast)
-        return;
-    res = makeNode(Result);
-    res->plan.targetlist   = tlist;
-    res->plan.lefttree     = scan;
-    res->plan.startup_cost = scan->startup_cost;
-    res->plan.total_cost   = scan->total_cost;
-    res->plan.plan_rows    = scan->plan_rows;
-    res->plan.plan_width   = scan->plan_width;
-    if (top == scan)
-    {
-        stmt->planTree = (Plan *) res;
-        return;
-    }
-    top->targetlist = NIL;
-    foreach(lp, tlist)
-        top->targetlist = lappend(top->targetlist,
-                                  makeTargetEntry((Expr *) makeVarFromTargetEntry(OUTER_VAR, lfirst(lp)),
-                                                  lfirst_node(TargetEntry, lp)->resno,
-                                                  lfirst_node(TargetEntry, lp)->resname, false));
-    outerPlan(top) = (Plan *) res;
-}
-
 /* True if the query, at any level, reads a table pg_duckdb keeps in DuckDB or calls
  * a function or aggregate pg_duckdb declares (ctx: its extension OID): in FROM, a
  * cold read's duckdb.query or read_parquet; in an expression, the read rewrite's
@@ -7941,10 +7725,10 @@ cf_runs_in_duckdb(Query *query)
 
 static PlannedStmt *
 cf_next_planner(Query *parse, const char *query_string, int cursor_options,
-                ParamListInfo bound_params)
+                ParamListInfo bound_params CF_PLANNER_ES_PARAM)
 {
-    return prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params)
-                             : standard_planner(parse, query_string, cursor_options, bound_params);
+    return prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params CF_PLANNER_ES)
+                             : standard_planner(parse, query_string, cursor_options, bound_params CF_PLANNER_ES);
 }
 
 /* Whether the expression calls coldfront._exec_dual_cold. */
@@ -7986,13 +7770,42 @@ is_dual_tier_write(Query *parse)
     return false;
 }
 
+/*
+ * pg_duckdb (v1.2.3, DuckdbPlanNode) tops a scrollable cursor's finished plan
+ * with a Material, which keeps its CustomScan's target list: Vars on the scan's
+ * custom_scan_tlist (INDEX_VAR), which EXPLAIN VERBOSE cannot resolve at the
+ * Material ("bogus varno: -3"). Give the Material the target list
+ * set_plan_references builds for one (set_dummy_tlist_references): a Var on
+ * its input (OUTER_VAR) per entry.
+ */
+static void
+cf_fix_scroll_material(Plan *plan)
+{
+    List     *tlist = NIL;
+    ListCell *lc;
+
+    if (!IsA(plan, Material) || outerPlan(plan) == NULL || !IsA(outerPlan(plan), CustomScan))
+        return;
+    foreach(lc, plan->targetlist)
+    {
+        TargetEntry *tle = flatCopyTargetEntry(lfirst_node(TargetEntry, lc));
+        Var         *var = makeVarFromTargetEntry(OUTER_VAR, tle);
+
+        var->varnosyn    = IsA(tle->expr, Var) ? ((Var *) tle->expr)->varnosyn : 0;
+        var->varattnosyn = IsA(tle->expr, Var) ? ((Var *) tle->expr)->varattnosyn : 0;
+        tle->expr = (Expr *) var;
+        tlist = lappend(tlist, tle);
+    }
+    plan->targetlist = tlist;
+}
+
 static PlannedStmt *
 coldfront_planner(Query *parse, const char *query_string, int cursor_options,
-                  ParamListInfo bound_params)
+                  ParamListInfo bound_params CF_PLANNER_ES_PARAM)
 {
-    PlannedStmt *stmt;
     bool         reads = parse->commandType == CMD_SELECT && coldfront_registry_present() &&
                          query_reads_tiered_view(parse);
+    PlannedStmt *stmt;
 
     /* A dual-tier write writes both tiers, so clear pg_duckdb's mixed-write
      * guard for this transaction (GUC_ACTION_LOCAL resets it at tx end) before
@@ -8031,7 +7844,7 @@ coldfront_planner(Query *parse, const char *query_string, int cursor_options,
 
                 if (bound_params == NULL)
                 {
-                    PlannedStmt *generic = standard_planner(parse, query_string, cursor_options, NULL);
+                    PlannedStmt *generic = standard_planner(parse, query_string, cursor_options, NULL CF_PLANNER_ES);
 
                     generic->planTree->total_cost = CF_GENERIC_PLAN_COST;
                     return generic;
@@ -8043,9 +7856,9 @@ coldfront_planner(Query *parse, const char *query_string, int cursor_options,
             parse = (Query *) cf_json_builder_mutator((Node *) parse, &jc);
         }
     }
-    stmt = cf_next_planner(parse, query_string, cursor_options, bound_params);
-    if (reads && cf_is_duckdb_plan(stmt->planTree))
-        cf_return_jsonb(parse, stmt);
+    stmt = cf_next_planner(parse, query_string, cursor_options, bound_params CF_PLANNER_ES);
+    if (cursor_options & CURSOR_OPT_SCROLL)
+        cf_fix_scroll_material(stmt->planTree);
     return stmt;
 }
 

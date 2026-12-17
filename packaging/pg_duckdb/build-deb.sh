@@ -16,7 +16,7 @@ prepare() {
   # This function is for debugging purpose if you have your own keys. GH workflow does not need it.
   #import_gpg_keys
 
-  echo "Vendoring pg_duckdb @ ${PG_DUCKDB_COMMIT} with bundled DuckDB submodule (v1.5.4)..."
+  echo "Vendoring pg_duckdb @ ${PG_DUCKDB_COMMIT} with bundled DuckDB submodule (v2.0.1)..."
   rm -rf "$BUILD_DIR"
   mkdir -p "$BUILD_DIR"
   git init -q "$SRC_DIR"
@@ -27,8 +27,6 @@ prepare() {
     git checkout -q FETCH_HEAD
     git submodule update --init --recursive --depth 1
     git apply "$CWD/docker/pg_duckdb-extract-field-quoting.patch"
-    # See build-rpm.sh: the base recipe's DuckDB patches.
-    bash "${CWD}/packaging/apply-base-patches.sh" duckdb third_party/duckdb
     # See build-rpm.sh: GitHub tarballs omit submodules and the Makefile gates
     # the DuckDB build on a `.git/modules/third_party/duckdb/HEAD` marker. Drop
     # .git but leave the marker so `make` treats the submodule as checked out.
@@ -55,7 +53,7 @@ prepare() {
   sudo apt-get build-dep -y .
 
   # --- bullseye only: build curl >= 7.77 from source for the build (NOT shipped).
-  # bullseye ships libcurl 7.74, too old to compile the DuckDB 1.5.x httpfs
+  # bullseye ships libcurl 7.74, too old to compile DuckDB's httpfs
   # (CURLSSLOPT_AUTO_CLIENT_CERT, curl >= 7.77). Build it to a build-local prefix
   # and expose it to find_package(CURL); we do NOT rpath it, so the produced .so
   # resolves libcurl.so.4 from the system at runtime, bullseye's 7.74, which
@@ -88,10 +86,10 @@ build() {
   echo "Building Debian package..."
   DISTRO=$(lsb_release -cs)
   rm -rf debian/changelog
-  echo "pgedge-pg-duckdb (${PG_DUCKDB_VERSION}-${PG_DUCKDB_BUILDNUM}.${DISTRO}) unstable; urgency=low" >> debian/changelog
+  echo "pgedge-pg-duckdb (${PG_DUCKDB_EPOCH}:${PG_DUCKDB_VERSION}-${PG_DUCKDB_BUILDNUM}.${DISTRO}) unstable; urgency=low" >> debian/changelog
   echo "  * Initial Release." >> debian/changelog
   echo " -- pgEdge Build Team <support@pgedge.com>  $(date -R)" >> debian/changelog
-  dch -D "$DISTRO" --force-distribution -v "${PG_DUCKDB_VERSION}-${PG_DUCKDB_BUILDNUM}.${DISTRO}" "pgEdge pg_duckdb ${PG_DUCKDB_VERSION} for $DISTRO"
+  dch -D "$DISTRO" --force-distribution -v "${PG_DUCKDB_EPOCH}:${PG_DUCKDB_VERSION}-${PG_DUCKDB_BUILDNUM}.${DISTRO}" "pgEdge pg_duckdb ${PG_DUCKDB_VERSION} for $DISTRO"
 
   PATH=/usr/lib/postgresql/${PG_MAJOR_VERSION}/bin:$PATH dpkg-buildpackage -us -uc -b
 }

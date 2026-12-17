@@ -1,8 +1,8 @@
-# ColdFront image on the DuckDB 1.5.x stack: the thin coldfront layer on top of
+# ColdFront image on the DuckDB 2.0.1 stack: the thin coldfront layer on top of
 # the prebuilt coldfront-duckdb-base. The base (docker/Dockerfile.duckdb15-base)
-# holds the expensive, stable compiles, pg_duckdb (DuckDB 1.5.4, patched) and the
-# patched duckdb-iceberg extensions (iceberg/avro/azure/postgres_scanner,
-# v1.5-variegata). This build only compiles the coldfront C extension (seconds),
+# holds the expensive, stable compiles, pg_duckdb 1.2.3 (DuckDB 2.0.1, patched),
+# httpfs and the patched duckdb-iceberg extensions
+# (iceberg/avro/azure/postgres_scanner). This build only compiles the coldfront C extension (seconds),
 # so CI and local builds are fast and always test the current coldfront source.
 #
 # COLDFRONT_BASE is the prebuilt ghcr.io/pgedge base image. It is pulled from
@@ -37,7 +37,7 @@ COPY extension/coldfront /build/coldfront
 RUN DESTDIR=/out make -C /build/coldfront install with_llvm=no
 
 # ─── app runtime: coldfront extension on top of the base ─────────────────────────
-# pg_duckdb 1.5.4, the iceberg/avro/azure/postgres_scanner extensions, pgvector,
+# pg_duckdb 1.2.3, httpfs, the iceberg/avro/azure/postgres_scanner extensions, pgvector,
 # libcurl 8.12, COLDFRONT_DUCKDB_* env and /data are inherited from the base. This stage
 # adds coldfront's .so + SQL/control (distinct filenames, so nothing of
 # pg_duckdb is overwritten) and the entrypoint.

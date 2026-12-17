@@ -1,0 +1,39 @@
+# iceberg-data-file-format-v20.patch
+#
+# Applies to: duckdb-iceberg @ f979b5b2 (the ref DuckDB v2.0.1 pins), DuckDB
+# v2.0.1.
+#
+# Cross-engine interop patch, with
+# iceberg-manifest-list-format-version-v20.patch.
+#
+# Problem: duckdb-iceberg records the data-file 'file_format' in lower case
+# ("parquet") in the manifest entry's data_file struct, because the same
+# string doubles as the DuckDB copy-function name and the file extension. The
+# Iceberg spec's file-format enum is upper case (AVRO/ORC/PARQUET/PUFFIN), and
+# strict Apache readers match it case-sensitively; iceberg-go's compaction
+# read fails with
+#   "not implemented: only parquet format is implemented, got parquet"
+#
+# Fix: upper-case 'file_format' where the manifest writer writes it
+# (DataFileVectorWriters::WriteRow), the one place data, delete and puffin
+# entries are serialized. Every internal lower-case use is untouched.
+#
+# Inert to duckdb-iceberg's own reads: every comparison of file_format at
+# f979b5b2 is case-insensitive (StringUtil::CIEquals).
+#
+diff --git a/src/core/metadata/manifest/iceberg_manifest.cpp b/src/core/metadata/manifest/iceberg_manifest.cpp
+index a3a9d698..968a2fe4 100644
+--- a/src/core/metadata/manifest/iceberg_manifest.cpp
++++ b/src/core/metadata/manifest/iceberg_manifest.cpp
+@@ -74,7 +74,10 @@ struct DataFileVectorWriters {
+ 		}
+ 
+ 		file_path.WriteValue(string_t(data_file.file_path));
+-		file_format.WriteValue(string_t(data_file.file_format));
++		//! Upper case, as the spec's file-format enum: strict Apache readers match it
++		//! case-sensitively, while duckdb-iceberg keeps the lower-case name internally
++		//! as the copy function and the file extension.
++		file_format.WriteValue(string_t(StringUtil::Upper(data_file.file_format)));
+ 
+ 		WritePartitionStructRow(partition, row_idx, data_file, table_metadata, target_schema, schema_partition_info);
+ 

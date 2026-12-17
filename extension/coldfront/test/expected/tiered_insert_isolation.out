@@ -76,9 +76,10 @@ BOOLEAN
 [ Rows: 0]
 
 
-NOTICE:  result: Success	
-BOOLEAN	
-[ Rows: 0]
+NOTICE:  result: rowcount	
+BIGINT	
+[ Rows: 1]
+-1
 
 
 NOTICE:  result: Count	
@@ -121,9 +122,10 @@ BOOLEAN
 [ Rows: 0]
 
 
-NOTICE:  result: Success	
-BOOLEAN	
-[ Rows: 0]
+NOTICE:  result: rowcount	
+BIGINT	
+[ Rows: 1]
+-1
 
 
 NOTICE:  result: Count	
@@ -207,9 +209,10 @@ BOOLEAN
 [ Rows: 0]
 
 
-NOTICE:  result: Success	
-BOOLEAN	
-[ Rows: 0]
+NOTICE:  result: rowcount	
+BIGINT	
+[ Rows: 1]
+-1
 
 
 NOTICE:  result: Count	

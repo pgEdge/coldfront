@@ -205,10 +205,15 @@ func wholeFiles(tasks []table.FileScanTask) ([]table.FileScanTask, map[string]bo
 	return files, live
 }
 
-// filePathBoundID is the field id under which duckdb-iceberg 5edc45f0 writes the
-// bounds of a position-delete file's file_path column. iceberg-go reads them
-// under 2147483546, the id the Iceberg spec gives that column.
-const filePathBoundID = 2147483646
+// The field ids under which a position-delete file's file_path bounds are
+// written: specFilePathID, the id the Iceberg spec gives that column, by
+// duckdb-iceberg f979b5b2 (DuckDB v2.0.1) and iceberg-go, and duckdbFilePathID
+// by duckdb-iceberg 5edc45f0 (DuckDB v1.5.4), whose delete files stay in a table
+// until a compaction rewrites their data files.
+const (
+	specFilePathID   = 2147483546
+	duckdbFilePathID = 2147483646
+)
 
 // names reports whether position-delete file d names the data file at path. A
 // delete file whose file_path bounds are equal and are the path of a data file
@@ -223,8 +228,12 @@ func names(d iceberg.DataFile, path string, live map[string]bool) bool {
 // namedPath returns the file_path bounds of position-delete file d, and whether
 // they are equal, so that they name a single data file.
 func namedPath(d iceberg.DataFile) (string, bool) {
-	lower, upper := d.LowerBoundValues()[filePathBoundID], d.UpperBoundValues()[filePathBoundID]
-	return string(lower), bytes.Equal(lower, upper)
+	for _, id := range []int{specFilePathID, duckdbFilePathID} {
+		if lower, ok := d.LowerBoundValues()[id]; ok {
+			return string(lower), bytes.Equal(lower, d.UpperBoundValues()[id])
+		}
+	}
+	return "", false
 }
 
 // liveBytes returns the part of a data file's size that its undeleted rows take,
@@ -382,12 +391,11 @@ func rewrittenFiles(groups []table.CompactionTaskGroup) map[string]bool {
 // every one that names (see names) a data file no group rewrites. iceberg-go
 // removes each delete file attached to a file it rewrites and leaves it to the
 // caller to keep one that still applies to a file outside the rewrite.
-// duckdb-iceberg 5edc45f0, the DuckDB 1.5 line the base image builds, writes no
-// referenced_data_file for a v2 delete file, so iceberg-go attaches it to every
-// data file of its partition, and a partition rewritten only in part would lose
-// the deletes of the files left in it. duckdb-iceberg's line for DuckDB 2.0
-// writes referenced_data_file, which ties each delete file to the one data file
-// it names.
+// iceberg-go attaches a v2 delete file with no referenced_data_file, which
+// duckdb-iceberg 5edc45f0 writes, to every data file of its partition, so a
+// partition rewritten only in part would lose the deletes of the files left in
+// it. duckdb-iceberg f979b5b2 writes referenced_data_file, which ties each
+// delete file to the one data file it names.
 func keptDeletes(live map[string]bool, tasks []table.FileScanTask, groups []table.CompactionTaskGroup) map[string]bool {
 	rewritten := rewrittenFiles(groups)
 	kept := map[string]bool{}
@@ -558,10 +566,12 @@ func (b keyBand) tasks(tasks []table.FileScanTask, field iceberg.NestedField) []
 // bandScan returns a scan of the rows of tbl that filter keeps, read by one
 // worker: each worker can hold the decoded rows of a whole file, and the rows
 // with a NULL key go to the writer as they are read, however many there are.
-// DuckDB 1.5.4 writes a vector column's pages above the Parquet reader's
-// default limits of 64 MiB compressed and 256 MiB uncompressed: a page of
-// 1,024-dimension vectors that vector_train rewrote held 107 MB compressed.
-// Parquet records a page's size as an int32.
+// DuckDB (v2.0.1) writes a column chunk as data pages of up to 100 MB
+// uncompressed, and a clustered table's 2048-row chunk of a vector column
+// holds 2048 x dimensions x 4 bytes, above the Parquet reader's default limit
+// of 64 MiB compressed beyond 8,192 dimensions (pgvector stores 16,000). The
+// limits are raised to the most a page can hold: Parquet records a page's
+// size as an int32.
 func bandScan(tbl *table.Table, filter iceberg.BooleanExpression) *table.Scan {
 	limit := strconv.Itoa(math.MaxInt32)
 	return tbl.Scan(table.WithRowFilter(filter), table.WithMaxConcurrency(1), table.WithOptions(iceberg.Properties{

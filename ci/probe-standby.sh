@@ -18,7 +18,7 @@
 # GREEN authorizes building the standby cells (matrix.sh step 4). RED keeps them
 # PENDING and localizes exactly what pg_duckdb does on a standby.
 #
-# Usage: ci/probe-standby.sh [--pg 16|17|18] [--keep]
+# Usage: ci/probe-standby.sh [--pg 16|17|18|19] [--keep]
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"

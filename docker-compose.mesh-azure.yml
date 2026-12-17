@@ -1,9 +1,9 @@
-# 3-node Spock mesh on the DuckDB 1.5.x (Azure ADLS) image — the mesh counterpart
+# 3-node Spock mesh on the DuckDB 2.0.1 (Azure ADLS) image — the mesh counterpart
 # of docker-compose.matrix-azure.yml. Same topology as docker-compose.mesh.yml
 # (db1/db2/db3, MESH=on, snowflake nodes 1/2/3, Lakekeeper on its own PG)
 # but the cold store is Azure ADLS Gen2, so:
 #   - the db nodes use the pre-built coldfront-duckdb15:pg<major> image (azure +
-#     iceberg 1.5.x extensions), NOT the stock build: stage,
+#     iceberg 2.0.1 extensions), NOT the stock build: stage,
 #   - the warehouse is wh-azure (an adls storage profile — ci/topo/mesh.sh creates
 #     it against the real account from COLDFRONT_AZURE_* env),
 #   - there is NO seaweedfs (the cold store is real ADLS).
