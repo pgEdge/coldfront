@@ -605,8 +605,10 @@ database inside the PostgreSQL container, so its first upgrade copies the
 database into the volume before Compose replaces the container.
 
 Run the following steps from the checkout directory, in a shell where
-`PG_MAJOR` is set, and give each `docker compose` command the options, such
-as `--profile local-store`, that started the stack:
+`PG_MAJOR` and the `COLDFRONT_PG_PORT`, `COLDFRONT_LK_PORT`, and
+`COLDFRONT_S3_PORT` variables are set as they were for the installation, and
+give each `docker compose` command the options, such as
+`--profile local-store`, that started the stack:
 
 1. Stop the PostgreSQL container, and keep its name for the copy in step 4:
 

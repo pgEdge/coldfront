@@ -883,8 +883,8 @@ Decoupled mode has the following limitations:
 
 - A transaction reads a cold table as it was when the transaction first read
   it, at every isolation level: a commit by another session after that read
-  stays invisible until the transaction ends, where PostgreSQL would show it
-  to the next statement. See
+  stays invisible until the transaction ends, where PostgreSQL at READ
+  COMMITTED would show it to the next statement. See
   [Understanding ColdFront Caveats](caveats.md) for the details, and for a
   cold write in a transaction block that has already read the same table.
 - A transaction block that writes a decoupled table cannot also write a
