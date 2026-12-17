@@ -1,5 +1,5 @@
 -- A table or column name DuckDB cannot parse is refused wherever ColdFront gives
--- it a cold tier. pg_duckdb c04e6a2 hands DuckDB each identifier quoted the way
+-- it a cold tier. pg_duckdb v1.2.3 hands DuckDB each identifier quoted the way
 -- PostgreSQL quotes it, so a name PostgreSQL leaves bare reaches DuckDB bare, and
 -- DuckDB's parser takes some of those as keywords.
 -- White-box like ddl_alter_column: each refusal comes before any Iceberg call, so
@@ -19,23 +19,23 @@ SET coldfront.loopback_dsn = '';
 --    coldfront._require_duckdb_name goes with it.
 CREATE TABLE public.kw_heap (id int, "by" int);
 CREATE TEMP TABLE kw_stage USING duckdb AS SELECT "id", "by" FROM public.kw_heap;
-ERROR:  (PGDuckDB/CreatePlan) Prepared query returned an error: Parser Error: syntax error at or near "by"
+ERROR:  (PGDuckDB/CreatePlan) Prepared query returned an error: Parser Error: syntax error at or near "FROM"
 
 LINE 1: SELECT id, by FROM pgduckdb.public.kw_heap
-                   ^
+                      ^^^^
 CREATE TABLE public."show" (id int);
 CREATE VIEW public.kw_over_show AS SELECT id FROM public."show";
 CREATE TEMP TABLE kw_qual USING duckdb AS SELECT id FROM public.kw_over_show;
 ERROR:  (PGDuckDB/CreatePlan) Prepared query returned an error: Parser Error: syntax error at or near "show"
 
 LINE 1: SELECT id FROM (SELECT show.id FROM pgduckdb.public.show) kw_over_show
-                               ^
+                               ^^^^
 CREATE VIEW public."at" AS SELECT id FROM public.kw_heap;
 CREATE TEMP TABLE kw_alias USING duckdb AS SELECT id FROM public."at";
 ERROR:  (PGDuckDB/CreatePlan) Prepared query returned an error: Parser Error: syntax error at or near "at"
 
 LINE 1: ... id FROM (SELECT kw_heap.id FROM pgduckdb.public.kw_heap) at
-                                                                     ^
+                                                                     ^^
 -- 2. The refused names, derived from both parsers: every DuckDB keyword that
 --    PostgreSQL leaves bare and that DuckDB's parser rejects as a column, or as
 --    a table's alias and the qualifier of its columns. A pin move that changes

@@ -70,15 +70,15 @@ SELECT coldfront._partition_clause('[{"name":"id","type":"bigint"}]',
 -- A clustered table's layout properties. The file-size target goes only on an
 -- unpartitioned table: the engine refuses it on a partitioned one.
 SELECT coldfront._vec_layout_props('_cf_vec_list_e,id', false) AS unpartitioned;
-                                                            unpartitioned                                                             
---------------------------------------------------------------------------------------------------------------------------------------
-  WITH ('write.parquet.row-group-limit'='2048', 'write.target-file-size-bytes'='536870912', 'coldfront.sort-key'='_cf_vec_list_e,id')
+                                                                                unpartitioned                                                                                
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+  WITH ('write.parquet.row-group-limit'='2048', 'write.parquet.row-group-size'='2048', 'write.target-file-size-bytes'='536870912', 'coldfront.sort-key'='_cf_vec_list_e,id')
 (1 row)
 
 SELECT coldfront._vec_layout_props('_cf_vec_list_e,id', true) AS partitioned;
-                                       partitioned                                        
-------------------------------------------------------------------------------------------
-  WITH ('write.parquet.row-group-limit'='2048', 'coldfront.sort-key'='_cf_vec_list_e,id')
+                                                           partitioned                                                           
+---------------------------------------------------------------------------------------------------------------------------------
+  WITH ('write.parquet.row-group-limit'='2048', 'write.parquet.row-group-size'='2048', 'coldfront.sort-key'='_cf_vec_list_e,id')
 (1 row)
 
 SELECT coldfront._vec_layout_props(NULL, true) = '' AS no_vector;

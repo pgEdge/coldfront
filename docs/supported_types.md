@@ -383,9 +383,7 @@ refuses such a column when you create the table.
 
 Spell the array type of a decoupled table as the element type followed by
 `[]`, such as `integer[]`; ColdFront refuses the spellings `integer[3]` and
-`integer ARRAY`. `ALTER TABLE ... ADD COLUMN` cannot add an array column to a
-tiered table, because duckdb-iceberg does not add a nested column to an
-Iceberg table.
+`integer ARRAY`.
 
 A write accepts an array as an `ARRAY[...]` constructor, as a brace literal
 such as `'{a,b}'`, or as a bound parameter. A tiered `INSERT` runs the source
@@ -404,8 +402,7 @@ following array operations work in such a read:
 
 - `x = ANY(arr)`, `arr @> ARRAY[...]` and `arr && ARRAY[...]`.
 - subscripts and slices, which count from 1, such as `arr[1]` and `arr[1:2]`.
-- `array_length(arr, 1)` and `unnest(arr)`.
+- `array_length(arr, 1)`, `cardinality(arr)` and `unnest(arr)`.
 
 A brace literal and a bound array parameter fail in such a read, as both do
-for a vector. The `cardinality()` function also fails, because DuckDB defines
-`cardinality()` for maps only.
+for a vector.

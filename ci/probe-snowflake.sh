@@ -10,7 +10,7 @@
 # asserts snowflake.get_epoch(id) * 1000 == (id >> 22) + 1672531200000 for each.
 # get_epoch returns SECONDS, so *1000 yields the same milliseconds idmap.go uses.
 #
-# Usage: ci/probe-snowflake.sh [--pg 16|17|18] [--keep]
+# Usage: ci/probe-snowflake.sh [--pg 16|17|18|19] [--keep]
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"

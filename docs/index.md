@@ -49,7 +49,7 @@ tier, so the application sees one relation:
                     on one relation: "events"
                                 │
    ┌────────────────────────────▼─────────────────────────────┐
-   │                 PostgreSQL 16 / 17 / 18                  │
+   │               PostgreSQL 16 / 17 / 18 / 19               │
    │                                                          │
    │  events view: reads return hot + cold rows               │
    │  coldfront extension: routes writes by tier.             │

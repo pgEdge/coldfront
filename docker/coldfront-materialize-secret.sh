@@ -1,6 +1,6 @@
 #!/bin/bash
 # coldfront-materialize-secret.sh: write this node's DuckDB storage secret from
-# the coldfront.storage_secret row when the secret file is absent.
+# the coldfront.storage_secret row.
 #
 # DuckDB keeps a static credential's persistent secret in
 # $HOME/.duckdb/stored_secrets, outside PGDATA, so a recreated container, a new
@@ -8,9 +8,8 @@
 # accepts connections, polling once a second because a server still in recovery
 # logs each refused attempt, and runs on a standby too (a SELECT and a DuckDB
 # file write). It stops at once when pg_isready cannot run at all (status above
-# 2). An existing file is left alone: DuckDB 1.5.4 replaces one by deleting it
-# first, and a session that starts its DuckDB instance in between would load no
-# secret.
+# 2). DuckDB replaces an existing file by renaming the new one over it, so a
+# session that starts its DuckDB instance meanwhile loads one or the other.
 #
 # It connects through the libpq environment (PGHOST, PGUSER, PGDATABASE) and
 # ignores its arguments, so it also serves as a Patroni callback, which passes
@@ -24,8 +23,7 @@ until pg_isready -q; do
     sleep 1
 done
 name=$(psql -qXtA -c "SELECT name FROM coldfront.storage_secret WHERE NOT vended" 2>/dev/null)
-if [ -n "$name" ] && [ ! -f "$HOME/.duckdb/stored_secrets/$name.duckdb_secret" ] \
-    && psql -qX -c "SET client_min_messages = warning" \
+if [ -n "$name" ] && psql -qX -c "SET client_min_messages = warning" \
         -c "SELECT coldfront.materialize_storage_secret()" >/dev/null; then
     echo "coldfront: wrote the DuckDB storage secret $name"
 fi

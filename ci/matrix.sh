@@ -2,7 +2,8 @@
 # ci/matrix.sh — the ColdFront CI gate.
 #
 # Runs the host-side preflight ONCE (gofmt, go vet, golangci-lint, shellcheck,
-# hadolint, actionlint, unit tests, build),
+# hadolint, actionlint, unit tests, build, docs, base recipe hash, released
+# extension scripts),
 # then exercises the canonical user journey (ci/journey.sh) across deployment
 # cells. The journey is the single spec; a "cell" is one
 # PG-major × topology × mode × target combination. Per-cell the topology script
@@ -107,16 +108,31 @@ preflight() {
     pass "docs build --strict"
 
     step "preflight 11: base recipe hash (ci/base-ref.sh)"
-    local tag tmp
+    local tag tmp patch
     tag="$(ci/base-ref.sh)"
+    patch="$(sed -n 's/^COPY \(docker\/[^[:space:]]*\.patch\).*/\1/p' docker/Dockerfile.duckdb15-base | head -1)"
     tmp="$(mktemp -d)"; mkdir -p "$tmp/ci"; cp ci/base-ref.sh "$tmp/ci/"; cp -r docker "$tmp/"
-    echo >> "$tmp/docker/iceberg-data-file-format-v15.patch"
+    [ -n "$patch" ] && echo >> "$tmp/$patch"
     if [[ "$tag" =~ ^r[0-9a-f]{8}$ ]] && [ "$("$tmp/ci/base-ref.sh")" != "$tag" ]; then
         pass "base recipe hash $tag, and a patch edit changes it"
     else
         fail "ci/base-ref.sh: got '$tag'"; rm -rf "$tmp"; exit 1
     fi
     rm -rf "$tmp"
+
+    # A database on a release runs that release's extension scripts, and
+    # reaches a later version only through upgrade scripts, so a script a
+    # release shipped never changes: a later change goes in a new upgrade script.
+    step "preflight 12: extension scripts the latest release shipped"
+    local rel f changed=""
+    if ! rel="$(latest_release)"; then fail "no vX.Y.Z release tag, locally or on origin"; exit 1; fi
+    for f in $(git ls-tree --name-only "$rel" extension/coldfront/ | grep '/coldfront--.*\.sql$' || true); do
+        git diff --quiet "$rel" -- "$f" || changed="$changed $f"
+    done
+    if [ -n "$changed" ]; then
+        fail "changed since $rel shipped them:$changed (put the change in a new upgrade script)"; exit 1
+    fi
+    pass "the extension scripts $rel shipped are unchanged"
 }
 
 # ── Cells ────────────────────────────────────────────────────────────────────
@@ -140,7 +156,7 @@ run_cell() {
 # pair. azure has its own composes (the prebuilt coldfront-duckdb15:pg<major>
 # image + ADLS storage profile); s3 and gcs share the regular composes, which now
 # build docker/Dockerfile.duckdb15 inline — gcs is just the s3 path aimed at
-# storage.googleapis.com (HMAC), no image difference. Every cell is 1.5.x.
+# storage.googleapis.com (HMAC), no image difference. Every cell is DuckDB 2.0.1.
 compose_for() {
     case "$1/$2" in
         vanilla/azure) echo docker-compose.matrix-azure.yml;;
@@ -217,14 +233,14 @@ backend_ready() {
 
 # coverage_table  — print every matrix cell with RUN / PENDING(reason). No cell is
 # ever silently omitted; PENDING states what creds would flip it to RUN. The full
-# grid is PG{16,17,18} × {vanilla,mesh} × {tiered,decoupled} × {primary,standby} ×
-# {s3,aws,azure,gcs} = 96 cells, every one on the DuckDB 1.5.x patched-iceberg
+# grid is PG{16,17,18,19} × {vanilla,mesh} × {tiered,decoupled} × {primary,standby} ×
+# {s3,aws,azure,gcs} = 128 cells, every one on the DuckDB 2.0.1 patched-iceberg
 # image, plus the three vended lanes (S3 STS, Azure SAS and AWS STS credential
-# vending) vanilla-only: +36 cells.
+# vending) vanilla-only: +48 cells.
 coverage_table() {
-    step "MATRIX COVERAGE (full grid = 96 cells, all on DuckDB 1.5.x)"
+    step "MATRIX COVERAGE (full grid = 128 cells, all on DuckDB 2.0.1)"
     local pg topo mode tgt be st cell_st
-    for pg in 18 17 16; do
+    for pg in 18 19 17 16; do
       for be in s3 aws azure gcs vended azure-vended aws-vended; do
         if backend_ready "$be"; then st="RUN"; else
           case "$be" in
@@ -272,19 +288,19 @@ case "$SCOPE" in
     done
     ;;
   full)
-    # The whole grid: PG{16,17,18} × {vanilla,mesh} × {tiered,decoupled} ×
-    # {primary,standby} × {s3,aws,azure,gcs} = 96 cells, every one on the DuckDB
-    # 1.5.x patched-iceberg image. PG18 → 17 → 16 (reference major first); the
+    # The whole grid: PG{16,17,18,19} × {vanilla,mesh} × {tiered,decoupled} ×
+    # {primary,standby} × {s3,aws,azure,gcs} = 128 cells, every one on the DuckDB
+    # 2.0.1 patched-iceberg image. PG18 → 19 → 17 → 16 (reference major first); the
     # journey is version-agnostic and the persistent-secret attach path is identical.
     # s3 (SeaweedFS) is hermetic and ALWAYS runs — the default coverage. The real
     # cloud stores aws/azure/gcs are creds-gated: absent their COLDFRONT_* creds
     # they report PENDING and never run (never silently skipped). pg_regress (the
     # unit layer) runs once per major on s3·vanilla·tiered·primary.
     # PG_ONLY restricts the drive loop to a subset of majors (e.g. PG_ONLY="18")
-    # so GitHub CI can fan the majors across parallel runners; default = all three.
-    for pg in ${PG_ONLY:-18 17 16}; do
+    # so GitHub CI can fan the majors across parallel runners; default = all four.
+    for pg in ${PG_ONLY:-18 19 17 16}; do
       # azure cells consume a prebuilt image; build it once per major (cheap after
-      # the regular composes' inline 1.5 build — shared layers). aws/gcs reuse the
+      # the regular composes' inline build — shared layers). aws/gcs reuse the
       # inline-build composes (real cloud store, no local container), like s3.
       { backend_ready azure || backend_ready azure-vended; } && { prebuild_duckdb15 "$pg" || CELL_FAIL=$((CELL_FAIL + 1)); }
       # vended = SeaweedFS STS credential vending (hermetic, S3 STS); azure-vended =
@@ -322,6 +338,8 @@ case "$SCOPE" in
         # Reproducible cross-check of the snowflake id↔epoch math (idmap.go) vs the
         # live extension — once on pg18 (snowflake is version-agnostic).
         run_cell "probe-snowflake (id↔epoch cross-check)" bash "$SCRIPT_DIR/probe-snowflake.sh" --pg 18
+        # The documented Docker upgrade from the latest release to this checkout.
+        run_cell "upgrade (latest release → this checkout, Docker)" bash "$SCRIPT_DIR/upgrade.sh" --pg 18
         ;;
     esac
     coverage_table

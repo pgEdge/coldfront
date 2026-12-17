@@ -195,7 +195,7 @@ SELECT coldfront._iceberg_storage_type('inet[]', 'ips');
 ERROR:  coldfront: column "ips": PG type inet has no Iceberg-compatible mapping. Supported: bigint, integer, smallint, real, double precision, boolean, timestamptz, timestamp, date, time, uuid, text, varchar(N), char(N), bytea, numeric(P,S), jsonb, json, interval, vector(N), halfvec(N), and one-dimensional arrays of those types except timestamptz, jsonb, json, interval and the vector types. inet/cidr/oid unsupported (store IP data as text, oid values as bigint); sparsevec unsupported (keep it in the hot tier)
 CONTEXT:  PL/pgSQL function _iceberg_storage_type(text,text) line 67 at RAISE
 PL/pgSQL function _iceberg_storage_type(text,text) line 14 at assignment
--- timestamptz[] is refused because pg_duckdb (c04e6a2) cannot read the column,
+-- timestamptz[] is refused because pg_duckdb (v1.2.3) cannot read the column,
 -- and every read of a tiered view after its first archive is a pg_duckdb scan of
 -- the hot table. The probe has a tiered view's shape: the DuckDB read in its
 -- second branch makes pg_duckdb plan the whole query, hot table included. When

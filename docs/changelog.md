@@ -8,6 +8,35 @@ this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- ColdFront runs on PostgreSQL 19, as an extension built from source and in
+  the Docker images. The packages are built for PostgreSQL 16, 17, and 18.
+- `ALTER TABLE ... ADD COLUMN` adds an array column to a tiered table.
+- A cold `MERGE` runs more than one `UPDATE` or `DELETE` action.
+- `cardinality()` works on an array in a read that DuckDB runs.
+- The Docker stack keeps the database in a named volume, and the installation
+  guide describes upgrading a package, bare-metal, or Docker installation.
+
+### Changed
+
+- The `coldfront` extension is at version 1.1. After an upgrade, run
+  `ALTER EXTENSION pg_duckdb UPDATE` and then `ALTER EXTENSION coldfront
+  UPDATE` in each database.
+- A transaction reads a cold table as it was at the transaction's first read
+  of that table, at every isolation level; a cold table that the transaction
+  first reads later shows the commits made until that read.
+- `ALTER COLUMN ... TYPE timestamp` on a `date` column of a cold table fails,
+  because Iceberg format version 2 has no promotion from `date` to
+  `timestamp`; the decoupled usage guide gives a replacement-column procedure.
+- DuckDB writes the Parquet files of a table without a vector column with row
+  groups of up to 128 MB, in place of 122,880 rows. A table with a clustered
+  vector column has 2048-row groups in DuckDB's writes as in the compactor's.
+- New data files of a table partitioned by month are written under
+  `<column>_month=<YYYY-MM>/` directories.
+- Every backend shares `duckdb.temporary_directory`; ColdFront creates no
+  per-backend spill subdirectories.
+
 ## [1.0.0] - 2026-12-07
 
 pgEdge ColdFront 1.0.0 is the first release of ColdFront for production use.

@@ -9,8 +9,8 @@
 #     has been staged.
 #
 # Usage: build-extensions.sh <output-dir>
-#   Requires the component pins in the environment (ICEBERG_REPO/REF/BRANCH,
-#   DUCKDB_VERSION/REPO, VCPKG_REPO); sources common.sh if they are unset.
+#   Requires the component pins in the environment (ICEBERG_REPO/REF,
+#   DUCKDB_VERSION/REPO, VCPKG_REPO/REF); sources common.sh if they are unset.
 set -euo pipefail
 
 OUT_DIR="${1:?usage: build-extensions.sh <output-dir>}"
@@ -36,19 +36,22 @@ ICE="${BUILD_ROOT}/duckdb-iceberg"
 echo "Cloning + patching duckdb-iceberg (DuckDB v${DUCKDB_VERSION}, ${DUCKDB_PLATFORM})..."
 rm -rf "$BUILD_ROOT"; mkdir -p "$BUILD_ROOT"
 git clone --filter=blob:none --no-checkout "${ICEBERG_REPO}" "$ICE"
-git -C "$ICE" fetch --depth 80 origin "${ICEBERG_BRANCH}"
+git -C "$ICE" fetch --depth 1 origin "${ICEBERG_REF}"
 git -C "$ICE" checkout "${ICEBERG_REF}"
 git -C "$ICE" submodule update --init --recursive --depth 1 --jobs 8
 # Pin the duckdb submodule to the engine version pg_duckdb links.
 rm -rf "$ICE/duckdb"
 git clone --depth 1 --branch "v${DUCKDB_VERSION}" --recurse-submodules "${DUCKDB_REPO}" "$ICE/duckdb"
 git clone "${VCPKG_REPO}" "${BUILD_ROOT}/vcpkg"
+git -C "${BUILD_ROOT}/vcpkg" checkout "${VCPKG_REF}"
 "${BUILD_ROOT}/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
 
 # extension set (avro/azure/postgres_scanner refs) + the ColdFront patches live
-# in the repo's docker/ dir; the patches are the base recipe's iceberg ones.
-cp "${CWD}/docker/iceberg-azure-extension-config-v15.cmake" "$ICE/extension_config.cmake"
+# in the repo's docker/ dir; the patches are the base recipe's iceberg and
+# postgres_scanner ones.
+cp "${CWD}/docker/iceberg-azure-extension-config-v20.cmake" "$ICE/extension_config.cmake"
 bash "${CWD}/packaging/apply-base-patches.sh" iceberg "$ICE"
+bash "${CWD}/packaging/apply-base-patches.sh" postgres_scanner "$ICE/duckdb/.github/patches/extensions/postgres_scanner"
 
 echo "Building extensions (make release)..."
 (

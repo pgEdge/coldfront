@@ -1,7 +1,7 @@
-name: Base image (DuckDB 1.5.x)
+name: Base image (DuckDB 2.0.1)
 
 # Builds + publishes the coldfront-duckdb-base image (libcurl 8.12 + pg_duckdb
-# 1.5.4 + patched duckdb-iceberg) to ghcr.io/pgedge for PG 16/17/18. The app image
+# 1.2.3 + patched duckdb-iceberg) to ghcr.io/pgedge for PG 16/17/18/19. The app image
 # (docker/Dockerfile.duckdb15) does `FROM` this; CI and local builds pull it.
 #
 # Every tag carries the recipe hash ci/base-ref.sh computes from the base
@@ -19,7 +19,7 @@ name: Base image (DuckDB 1.5.x)
 #
 # The arch/pg inputs scope a single one-off build (e.g. an arm64 smoke test on a
 # native ubuntu-24.04-arm runner, free for public repos). Left at defaults it
-# builds all three PG majors for both arches. Smoke builds default to NO push.
+# builds all four PG majors for both arches. Smoke builds default to NO push.
 on:
   workflow_dispatch:
     inputs:
@@ -29,10 +29,10 @@ on:
         default: both
         options: [both, amd64, arm64]
       pg:
-        description: 'PG major (single), or "all" for 16/17/18'
+        description: 'PG major (single), or "all" for 16/17/18/19'
         type: choice
         default: all
-        options: [all, '18', '17', '16']
+        options: [all, '19', '18', '17', '16']
       push:
         description: 'Push to GHCR (off = smoke; on = per-arch + multi-arch + floating)'
         type: boolean
@@ -69,7 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ inputs.pg }}" = "all" ]; then
-            echo 'pgs=["18","17","16"]' >> "$GITHUB_OUTPUT"
+            echo 'pgs=["19","18","17","16"]' >> "$GITHUB_OUTPUT"
           else
             echo 'pgs=["${{ inputs.pg }}"]' >> "$GITHUB_OUTPUT"
           fi

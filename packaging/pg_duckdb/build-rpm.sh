@@ -3,7 +3,6 @@ set -euo pipefail
 
 # shellcheck disable=SC2034  # setup_dnf_build_env (common-functions.sh) reads $RHEL under `set -u`.
 RHEL="$(rpm --eval %rhel)"
-CWD="$(pwd)"
 
 prepare() {
   setup_dnf_build_env
@@ -11,7 +10,7 @@ prepare() {
   echo "Copying packaging files..."
   cp "${COMPONENT_NAME}/rpm/pg_duckdb.spec" ~/rpmbuild/SPECS/
 
-  echo "Vendoring pg_duckdb @ ${PG_DUCKDB_COMMIT} with bundled DuckDB submodule (v1.5.4)..."
+  echo "Vendoring pg_duckdb @ ${PG_DUCKDB_COMMIT} with bundled DuckDB submodule (v2.0.1)..."
   rm -rf "/tmp/pg_duckdb-${PG_DUCKDB_VERSION}"
   git init -q "/tmp/pg_duckdb-${PG_DUCKDB_VERSION}"
   (
@@ -21,9 +20,6 @@ prepare() {
     git checkout -q FETCH_HEAD
     git submodule update --init --recursive --depth 1
     git apply "$OLDPWD/docker/pg_duckdb-extract-field-quoting.patch"
-    # The base recipe's DuckDB patches (the brotli decoder fix for
-    # CVE-2026-111497), applied before .git goes below.
-    bash "${CWD}/packaging/apply-base-patches.sh" duckdb third_party/duckdb
     # GitHub auto-tarballs omit submodules, and pg_duckdb's Makefile gates the
     # DuckDB build on a `.git/modules/third_party/duckdb/HEAD` marker. Drop the
     # heavy .git history but leave that marker so `make` treats the submodule as
@@ -49,6 +45,7 @@ prepare() {
     --define "pgmajorversion ${PG_MAJOR_VERSION}" \
     --define "pginstdir /usr/pgsql-${PG_MAJOR_VERSION}" \
     --define "pg_duckdb_version ${PG_DUCKDB_VERSION}" \
+    --define "pg_duckdb_epoch ${PG_DUCKDB_EPOCH}" \
     --define "pg_duckdb_buildnum ${PG_DUCKDB_BUILDNUM}" \
     --define "curl_version ${CURL_VERSION}" \
     ~/rpmbuild/SPECS/pg_duckdb.spec
@@ -60,6 +57,7 @@ build() {
     --define "pgmajorversion ${PG_MAJOR_VERSION}" \
     --define "pginstdir /usr/pgsql-${PG_MAJOR_VERSION}" \
     --define "pg_duckdb_version ${PG_DUCKDB_VERSION}" \
+    --define "pg_duckdb_epoch ${PG_DUCKDB_EPOCH}" \
     --define "pg_duckdb_buildnum ${PG_DUCKDB_BUILDNUM}" \
     --define "curl_version ${CURL_VERSION}"
 }

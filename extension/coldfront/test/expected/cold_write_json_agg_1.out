@@ -175,16 +175,16 @@ ERROR:  (PGDuckDB/pgduckdb_raw_query_cpp) Catalog Error: Scalar Function with na
 Did you mean "json"?
 
 LINE 1:  SELECT json_agg(x) FROM (VALUES ('a')) v(x) 
-                ^
+                ^^^^^^^^^^^
 SELECT duckdb.raw_query($$ SELECT jsonb_agg(x) FROM (VALUES ('a')) v(x) $$);
 ERROR:  (PGDuckDB/pgduckdb_raw_query_cpp) Catalog Error: Scalar Function with name jsonb_agg does not exist!
 Did you mean "json"?
 
 LINE 1:  SELECT jsonb_agg(x) FROM (VALUES ('a')) v(x) 
-                ^
+                ^^^^^^^^^^^^
 -- json_group_array is why the target is not that: a macro cannot take ORDER BY.
 SELECT duckdb.raw_query($$ SELECT json_group_array(x ORDER BY x) FROM (VALUES ('a')) v(x) $$);
-ERROR:  (PGDuckDB/pgduckdb_raw_query_cpp) Invalid Input Error: Function "json_group_array" is a Macro Function. "DISTINCT", "FILTER", and "ORDER BY" are only applicable to aggregate functions.
+ERROR:  (PGDuckDB/pgduckdb_raw_query_cpp) Invalid Input Error: Function "json_group_array" is a Macro Function. "DISTINCT", "FILTER", and "ORDER BY" are only applicable to window and aggregate functions.
 -- Cleanup.
 DELETE FROM coldfront.tiered_views;
 DELETE FROM coldfront.archive_watermark;

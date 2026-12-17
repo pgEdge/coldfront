@@ -26,7 +26,7 @@
 #      I/O cleanly until set_storage_secret is re-run, after which it re-attaches to
 #      the SAME Iceberg cold tier.
 #
-# Usage: ci/ops.sh [--pg 16|17|18] [--keep]
+# Usage: ci/ops.sh [--pg 16|17|18|19] [--keep]
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"

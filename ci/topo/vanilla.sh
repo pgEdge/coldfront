@@ -3,10 +3,10 @@
 # bootstrap Lakekeeper + warehouse, run the journey against the primary, tear
 # down. Spock/snowflake are NOT loaded (vanilla = local advisory-lock bakery).
 #
-# Usage: ci/topo/vanilla.sh --mode tiered|decoupled [--pg 16|17|18]
+# Usage: ci/topo/vanilla.sh --mode tiered|decoupled [--pg 16|17|18|19]
 #                           [--compose <file>] [--keep] [--regress]
 #
-# --pg selects the PG major; the stack builds the DuckDB 1.5.x image
+# --pg selects the PG major; the stack builds the DuckDB 2.0.1 image
 # (docker/Dockerfile.duckdb15, spock/snowflake left out → vanilla).
 # --regress runs the pg_regress installcheck (the unit layer) against the same
 # up stack before the journey — used by ci/matrix.sh so the unit + E2E layers
@@ -20,7 +20,7 @@ source "$SCRIPT_DIR/../lib.sh"
 
 MODE="tiered"; COMPOSE_FILE="docker-compose.matrix.yml"; KEEP=0; REGRESS=0; STANDBY=0
 PG="${PG_MAJOR:-18}"
-# Cold-store backend: s3 (default) or azure (ADLS Gen2 on the DuckDB 1.5.x image,
+# Cold-store backend: s3 (default) or azure (ADLS Gen2 on the DuckDB 2.0.1 image,
 # via --compose docker-compose.matrix-azure.yml). azure reads its identifiers and
 # creds from env (never committed): COLDFRONT_AZURE_ACCOUNT, _FILESYSTEM, _KEY
 # (the warehouse credential) and _CONNECTION_STRING (the client-side secret).

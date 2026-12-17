@@ -9,13 +9,14 @@
 #      el9/el10 + jammy/noble/bookworm/trixie, amd64 + arm64:
 #        * packaging/coldfront-bin  — the Go tools (PG-independent, per-arch)
 #        * packaging/coldfront      — the coldfront PG extension (per PG major)
-#        * packaging/pg_duckdb                  — pg_duckdb 1.5.4 (per PG major)
+#        * packaging/pg_duckdb                  — pg_duckdb 1.2.3 (per PG major)
 #        * packaging/coldfront-duckdb-extensions — patched iceberg/avro/azure/
 #          postgres_scanner .duckdb_extension.
 #        * packaging/lakekeeper — Apache Iceberg REST Catalog, prebuilt binary
 #          (PG-independent, per-arch; needs glibc >= 2.34).
-#      pg_duckdb + duckdb-extensions keep their own version (1.5.4), lakekeeper
-#      its own (0.15.1); coldfront-bin + the extension track the release tag.
+#      pg_duckdb keeps its own version (1:1.2.3), duckdb-extensions the DuckDB
+#      version (2.0.1), lakekeeper its own (0.15.1); coldfront-bin + the
+#      extension track the release tag.
 #
 #      The duckdb-extensions are BUILD-ONCE per arch: build-duckdb-ext compiles
 #      them a single time on manylinux_2_28 (glibc 2.28 baseline → portable to
@@ -320,8 +321,9 @@ jobs:
                   set -euo pipefail
                   # Tag a component's cells with component_name + component_version.
                   # pg_duckdb + duckdb-extensions keep their own version (empty ->
-                  # common.sh default, the DuckDB version); coldfront-bin + the
-                  # extension take the release tag.
+                  # their common.sh default: pg_duckdb's own release for
+                  # pg_duckdb, the DuckDB version for the extensions);
+                  # coldfront-bin + the extension take the release tag.
                   tag_cells() {  # <matrix-json> <component_name> <version>
                       jq -c --arg c "$2" --arg v "$3" \
                         '[.include[] | . + {component_name:$c, component_version:$v}]' <<<"$1"

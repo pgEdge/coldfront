@@ -101,14 +101,14 @@ notes:
 | Lazy catalog ATTACH | The C hook calls `ensure_attached()` on the first query that touches a tiered view. | The ATTACH costs one round-trip on the first Iceberg query per session. |
 | Namespace create | `SELECT coldfront.create_iceberg_namespace('<ns>')` | The namespace reaches the catalog when the transaction commits, so the call runs in a transaction of its own before the first `CREATE TABLE` in the namespace. |
 | CREATE TABLE | `SELECT duckdb.raw_query('CREATE TABLE ice.<ns>.<name> (...)')` | The statement is DuckDB SQL in attached-catalog syntax. |
-| INSERT | The C hook rewrites an `INSERT INTO <view>` whose source is `VALUES (…)`, `SELECT … FROM <pg_table>` or `SELECT … FROM generate_series(…)` to one `SELECT coldfront._exec_iceberg_with_claim(<ref>, 'INSERT INTO ice.<ns>.<name> …')`. Source-table references get the prefix `pglocal.<schema>.<table>`, so DuckDB's `postgres` extension streams the source via libpq into the Iceberg writer. That attachment needs `coldfront.local_pg_dsn` (see [Bootstrap Sequence](#bootstrap-sequence)). A `WITH` entry that modifies data is refused, because DuckDB 1.5 has no data-modifying `WITH`. An `INSERT` nested in a `WITH` entry is rewritten in place when it reads no other entry, since DuckDB does not see them. | Each INSERT produces a single Iceberg snapshot, regardless of row count. |
+| INSERT | The C hook rewrites an `INSERT INTO <view>` whose source is `VALUES (…)`, `SELECT … FROM <pg_table>` or `SELECT … FROM generate_series(…)` to one `SELECT coldfront._exec_iceberg_with_claim(<ref>, 'INSERT INTO ice.<ns>.<name> …')`. Source-table references get the prefix `pglocal.<schema>.<table>`, so DuckDB's `postgres` extension streams the source via libpq into the Iceberg writer. That attachment needs `coldfront.local_pg_dsn` (see [Bootstrap Sequence](#bootstrap-sequence)). A `WITH` entry that modifies data is refused, because DuckDB would run its write outside the transaction. An `INSERT` nested in a `WITH` entry is rewritten in place when it reads no other entry, since DuckDB does not see them. | Each INSERT produces a single Iceberg snapshot, regardless of row count. |
 | UPDATE | The hook rewrites `UPDATE <view> SET … WHERE …` to `SELECT coldfront._exec_iceberg_with_claim(<ref>, 'UPDATE ice.<ns>.<name> SET ... WHERE ...')`. | Iceberg applies the update as merge-on-read. |
 | DELETE | The hook rewrites `DELETE FROM <view> WHERE …` to `SELECT coldfront._exec_iceberg_with_claim(<ref>, 'DELETE FROM ice.<ns>.<name> WHERE ...')`. | Iceberg records the delete in position-delete files. |
-| MERGE (PostgreSQL 17 and later) | The hook rewrites `MERGE INTO <view> USING … ON … WHEN …` to `SELECT coldfront._exec_iceberg_with_claim(<ref>, 'MERGE INTO ice.<ns>.<name> …')`, the source's PostgreSQL tables prefixed with `pglocal.<schema>.<table>` and each `INSERT` action's `OVERRIDING` clause dropped. Nested in a `WITH` entry it is rewritten in place when it reads no other entry, since DuckDB does not see them. | duckdb-iceberg runs one `UPDATE` or `DELETE` action per statement, and no `RETURNING`. |
+| MERGE (PostgreSQL 17 and later) | The hook rewrites `MERGE INTO <view> USING … ON … WHEN …` to `SELECT coldfront._exec_iceberg_with_claim(<ref>, 'MERGE INTO ice.<ns>.<name> …')`, the source's PostgreSQL tables prefixed with `pglocal.<schema>.<table>` and each `INSERT` action's `OVERRIDING` clause dropped. Nested in a `WITH` entry it is rewritten in place when it reads no other entry, since DuckDB does not see them. | duckdb-iceberg runs no `RETURNING`. |
 | SELECT (function-call form) | `SELECT … FROM iceberg_scan('ice.<ns>.<name>') r WHERE r['col'] = …` | Columns must use the `r['col']` accessor. In a fresh session, run `SELECT coldfront.ensure_attached();` first, or DuckDB treats the argument as a file path. |
 | SELECT (raw-query form) | `SELECT duckdb.raw_query('SELECT ... FROM ice.<ns>.<name> WHERE ...')` | The query returns a scalar or text result via pg_duckdb's NOTICE channel. |
 | ROLLBACK of writes | `BEGIN; raw_query(...); ROLLBACK;` | pg_duckdb's `XactCallback` ties the DuckDB and PG transactions together, so ROLLBACK undoes pending Iceberg writes. |
-| ALTER TABLE | `ALTER TABLE <view> ADD COLUMN <col> <type>`, `DROP COLUMN <col>`, `ALTER COLUMN <col> TYPE <type>` or `RENAME COLUMN <col> TO <new>` | The hook applies the change to the Iceberg table through the bakery and rebuilds the view from its own columns plus the change, keeping its owner and table-level grants; only the owner, or a role holding its privileges, can make the change, and the hook rebuilds the view as the extension's owner. A type change is limited to the widening duckdb-iceberg accepts, and an array column cannot be added. A vector column, a table adopted read-only, a default, constraint, collation, storage or compression option on an added column, a `USING` or `COLLATE` clause on a type change, and a subcommand other than a column change in the same statement are refused, and an object built on the view makes the change fail. |
+| ALTER TABLE | `ALTER TABLE <view> ADD COLUMN <col> <type>`, `DROP COLUMN <col>`, `ALTER COLUMN <col> TYPE <type>` or `RENAME COLUMN <col> TO <new>` | The hook applies the change to the Iceberg table through the bakery and rebuilds the view from its own columns plus the change, keeping its owner and table-level grants; only the owner, or a role holding its privileges, can make the change, and the hook rebuilds the view as the extension's owner. A type change is limited to the widening duckdb-iceberg accepts. A vector column, a table adopted read-only, a default, constraint, collation, storage or compression option on an added column, a `USING` or `COLLATE` clause on a type change, and a subcommand other than a column change in the same statement are refused, and an object built on the view makes the change fail. |
 | DROP TABLE | `SELECT coldfront.drop_iceberg_table('<schema>', '<name>', <purge>)` | The function removes the wrapper view and every registration row, vector configuration included. A raw `DROP TABLE` through `duckdb.raw_query` drops only the catalog table and leaves those rows behind. |
 
 The value that an `INSERT`, `UPDATE` or `MERGE` assigns to a `jsonb` column
@@ -557,7 +557,7 @@ The following table shows the status of each ACID property in decoupled mode:
 | Atomicity (multi-statement tx, graceful) | Yes. pg_duckdb's `XactCallback` ties the DuckDB transaction to PG's, so PG `ROLLBACK` undoes pending Iceberg writes. |
 | Atomicity (multi-statement tx, backend crash) | Partial. pg_duckdb commits the Iceberg snapshot at PRE_COMMIT, so a backend crash after that but before the PG commit record leaves the Iceberg write committed and the PG side lost. A crash after the Parquet upload but before the commit POST leaves unreferenced objects, which the compactor's orphan pass reclaims. |
 | Consistency | Yes, within a snapshot: Iceberg's serializable model and Lakekeeper's optimistic concurrency provide it. |
-| Isolation | Read-your-own-write within a tx works. Both the wrapper view, which reads through `duckdb.query('SELECT * FROM ice.…')`, and the plain `iceberg_scan('ice.…')` form read one Iceberg snapshot for the whole transaction: pg_duckdb runs one DuckDB transaction per PostgreSQL transaction, and duckdb-iceberg resolves the table as of that transaction's start. A commit by another session after the transaction's first read therefore stays invisible until the transaction ends, at READ COMMITTED as well as REPEATABLE READ (see [Limitations](#limitations)). pg_duckdb's planner folds the view's `duckdb.query(...)` into the same `ICEBERG_SCAN` plan as `iceberg_scan`, with identical predicate pushdown. |
+| Isolation | Read-your-own-write within a tx works. Both the wrapper view, which reads through `duckdb.query('SELECT * FROM ice.…')`, and the plain `iceberg_scan('ice.…')` form read a table as the transaction first reads it, and keep that state until the transaction ends, at every isolation level: pg_duckdb runs one DuckDB transaction per PostgreSQL transaction, and duckdb-iceberg loads a table at its latest state when the transaction first reads it and keeps it for the rest of that transaction (see [Limitations](#limitations)). pg_duckdb's planner folds the view's `duckdb.query(...)` into the same `ICEBERG_SCAN` plan as `iceberg_scan`, with identical predicate pushdown. |
 | Durability | Yes. Iceberg commits are durable on the object store once Lakekeeper acknowledges them, which is stronger than PG WAL on local disk for many production setups. |
 
 ## Concurrency / Horizontal Scaling - The Bakery Protocol
@@ -859,11 +859,11 @@ Decoupled (iceberg-only) is the right choice when:
   [Tiered-Specific Limitations](architecture_tiered.md#tiered-specific-limitations)
   section of the Tiered Mode page), no PK rebuild after bulk load, no
   partition-management script.
-- You can accept that cold reads in one transaction share one Iceberg snapshot,
-  even at READ COMMITTED (see [Limitations](#limitations)). Tables created via
-  `create_iceberg_table()` are queried with plain SQL through the wrapper view;
-  the verbose `iceberg_scan` / `raw_query` syntax applies only to tables used
-  without the helper.
+- You can accept that a transaction reads each cold table as it was at the
+  transaction's first read of that table (see [Limitations](#limitations)).
+  Tables created via `create_iceberg_table()` are queried with plain SQL
+  through the wrapper view; the verbose `iceberg_scan` / `raw_query` syntax
+  applies only to tables used without the helper.
 - You want true storage/compute decoupling: adding compute means starting a new
   PG node with `docker run`, with no data sync.
 
@@ -881,10 +881,12 @@ Tiered (the default) is the right choice when:
 
 Decoupled mode has the following limitations:
 
-- The cold tier keeps one Iceberg snapshot for the whole transaction, even at
-  READ COMMITTED: a commit by another session after the transaction's first
-  cold read stays invisible until the transaction ends, where PostgreSQL would
-  show it to the next statement.
+- A transaction reads a cold table as it was when the transaction first read
+  it, at every isolation level: a commit by another session after that read
+  stays invisible until the transaction ends, where PostgreSQL would show it
+  to the next statement. See
+  [Understanding ColdFront Caveats](caveats.md) for the details, and for a
+  cold write in a transaction block that has already read the same table.
 - A transaction block that writes a decoupled table cannot also write a
   PostgreSQL table unless `duckdb.unsafe_allow_mixed_transactions` is on:
   pg_duckdb refuses the PostgreSQL write, or the `COMMIT` when that write came
