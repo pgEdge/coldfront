@@ -19,3 +19,5 @@ Description: Patched DuckDB extensions for ColdFront tiered storage
  and interop patches. They are loaded by pg_duckdb; point
  duckdb.extension_directory at the install dir (see the installed config sample)
  so pg_duckdb loads these instead of downloading the unpatched upstream builds.
+ The package also installs DuckDB's httpfs extension, which pg_duckdb loads as
+ an extension file.

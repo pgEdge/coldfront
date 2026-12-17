@@ -49,7 +49,7 @@ prepare() {
   extrel="${COLDFRONT_EXTDIR#/}"
   dest="${extrel}/v${DUCKDB_VERSION}/${DUCKDB_PLATFORM}"
   {
-    for e in iceberg avro azure postgres_scanner; do
+    for e in iceberg avro azure postgres_scanner httpfs; do
       echo "${e}.duckdb_extension ${dest}/"
     done
     echo "coldfront-duckdb-extensions.conf.sample usr/share/pgedge-coldfront-duckdb-extensions/"

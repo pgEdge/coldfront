@@ -7,16 +7,16 @@ setting up PostgreSQL, Lakekeeper, and ColdFront itself.
 
 ## Using a Package to Install ColdFront
 
-pgEdge publishes ColdFront packages for PostgreSQL 16, 17, and 18 in the pgEdge
-Enterprise Postgres repository. The ColdFront packages provide everything that
-a build from source requires you to install manually, so a package installation
-needs no compiler, Go toolchain, or PostgreSQL development headers. The
-packages install the compiled `coldfront` extension, the `archiver`,
-`partitioner`, and `compactor` command-line tools, and the Lakekeeper catalog.
-The extension package depends on pg_duckdb and ColdFront's DuckDB extensions,
-so the package manager installs them as well. Both are patched builds rather
-than the upstream releases; they include ColdFront's patches to duckdb-iceberg,
-pg_duckdb, and DuckDB.
+pgEdge publishes ColdFront packages for PostgreSQL 16, 17, 18, and 19 in the
+pgEdge Enterprise Postgres repository. The ColdFront packages provide
+everything that a build from source requires you to install manually, so a
+package installation needs no compiler, Go toolchain, or PostgreSQL development
+headers. The packages install the compiled `coldfront` extension, the
+`archiver`, `partitioner`, and `compactor` command-line tools, and the
+Lakekeeper catalog. The extension package depends on pg_duckdb and ColdFront's
+DuckDB extensions, so the package manager installs them as well. Both are
+patched builds rather than the upstream releases; they include ColdFront's
+patches to duckdb-iceberg, pg_duckdb, and DuckDB.
 [Understanding ColdFront's DuckDB Stack](#understanding-coldfronts-duckdb-stack)
 describes each patch and why ColdFront applies it.
 
@@ -396,8 +396,8 @@ always uses the current source:
     ```
 
     pgEdge also publishes the base image as
-    `ghcr.io/pgedge/coldfront-duckdb-base:pg16`, `:pg17`, and `:pg18`, and
-    tags the image each release builds on with the release version, for
+    `ghcr.io/pgedge/coldfront-duckdb-base:pg16`, `:pg17`, `:pg18`, and `:pg19`,
+    and tags the image each release builds on with the release version, for
     example `ghcr.io/pgedge/coldfront-duckdb-base:pg18-v1.0.0`. If you skip
     this step, the next step uses the published image and needs no repository
     client certificate. To build on another published image, such as the
@@ -562,9 +562,12 @@ need to return to the earlier release.
 
 ### Upgrading a Package Installation
 
-Upgrade the ColdFront packages with the package manager, which also upgrades
-the pg_duckdb and DuckDB extension packages that the new release depends on.
-The DuckDB extension package installs the extensions for each DuckDB version
+Upgrade the ColdFront packages, the pg_duckdb package, and the DuckDB
+extension package in one package manager transaction. The ColdFront extension
+package requires the other two packages without a minimum version, so an
+upgrade of that package alone keeps the earlier pg_duckdb and DuckDB
+extensions, and the new `coldfront` extension does not run on them. The
+DuckDB extension package installs the extensions for each DuckDB version
 in a directory of their own under `duckdb.extension_directory`, so the
 existing configuration loads the new extensions. Restart PostgreSQL, and then
 update the extensions as [Updating the Extensions](#updating-the-extensions)

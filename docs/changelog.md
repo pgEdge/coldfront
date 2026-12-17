@@ -10,8 +10,8 @@ this project adheres to
 
 ### Added
 
-- ColdFront runs on PostgreSQL 19, as an extension built from source and in
-  the Docker images. The packages are built for PostgreSQL 16, 17, and 18.
+- ColdFront runs on PostgreSQL 19, from the packages, the Docker images, or a
+  build from source.
 - `ALTER TABLE ... ADD COLUMN` adds an array column to a tiered table.
 - A cold `MERGE` runs more than one `UPDATE` or `DELETE` action.
 - `cardinality()` works on an array in a read that DuckDB runs.
