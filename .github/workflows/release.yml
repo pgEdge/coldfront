@@ -144,6 +144,10 @@ jobs:
                   args: release --clean ${{ (github.event_name == 'workflow_dispatch' && github.ref_type != 'tag') && '--snapshot' || '' }}
               env:
                   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  # On a tag, release exactly the tag that started the run. Without
+                  # this GoReleaser takes the highest tag on the commit, and pre-release
+                  # tags (test, rc, beta) sort above the final. Empty (= unset) on branches.
+                  GORELEASER_CURRENT_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
             - name: Verify Linux binaries are statically linked
               run: |
                   set -euo pipefail
