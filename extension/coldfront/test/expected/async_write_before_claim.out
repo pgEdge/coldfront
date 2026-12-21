@@ -18,6 +18,13 @@ SET coldfront.local_pg_dsn = '';
 SET coldfront.iceberg_async_parquet = on;
 SET coldfront.iceberg_bakery_patch = on;
 SET lock_timeout = '500ms';
+-- PostgreSQL 19 adds a CONTEXT line to an error raised during a lock wait,
+-- naming the lock by the database OID, which differs from run to run, so the
+-- test leaves CONTEXT out there.
+SELECT current_setting('server_version_num')::int >= 190000 AS pg19 \gset
+\if :pg19
+\set SHOW_CONTEXT never
+\endif
 SELECT set_config('coldfront.loopback_dsn',
                   format('host=%s dbname=%s user=%s',
                          trim(split_part(current_setting('unix_socket_directories'), ',', 1)),
@@ -133,7 +140,7 @@ ERROR:  canceling statement due to lock timeout
 CONTEXT:  SQL statement "SELECT pg_advisory_xact_lock(hashtext('coldfront_iceberg:' || p_iceberg_ref))"
 PL/pgSQL function _take_iceberg_claim(text) line 13 at PERFORM
 SQL statement "SELECT coldfront._take_iceberg_claim(v_iceberg)"
-PL/pgSQL function _cross_tier_move(text,text,text,text,text) line 143 at PERFORM
+PL/pgSQL function _cross_tier_move(text,text,text,text,text) line 109 at PERFORM
 -- (6) The cold stream: a tiered INSERT whose source streams is one DuckDB
 --     write in the statement, and the claim at COMMIT meets the lock. The
 --     stream's second session connects to the regress database.
@@ -160,9 +167,10 @@ BOOLEAN
 [ Rows: 0]
 
 
-NOTICE:  result: Success	
-BOOLEAN	
-[ Rows: 0]
+NOTICE:  result: rowcount	
+BIGINT	
+[ Rows: 1]
+-1
 
 
 NOTICE:  result: Count	

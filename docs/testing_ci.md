@@ -7,11 +7,11 @@ additional cross-node stories, and cells that use vended credentials skip the
 checks that read the object store directly, such as the object-store
 assertions after a table is dropped. `ci/matrix.sh` drives the cells, and the
 scripts in `ci/topo/` bring up each topology. Every cell uses the same DuckDB
-1.5 app image,
+2.0 app image,
 [`docker/Dockerfile.duckdb15`](https://github.com/pgEdge/ColdFront/blob/main/docker/Dockerfile.duckdb15),
 built on the prebuilt
 [base image](https://github.com/pgEdge/ColdFront/blob/main/docker/Dockerfile.duckdb15-base)
-with `--build-arg PG_MAJOR=16`, `17`, or `18`. To build ColdFront before you
+with `--build-arg PG_MAJOR=16`, `17`, `18`, or `19`. To build ColdFront before you
 test it, see [Installing ColdFront](installation.md).
 
 ## Pre-Commit Gate
@@ -65,6 +65,9 @@ gate is fast enough to run on every commit and performs the following checks:
 - The compactor module checks: vet, lint, test, and build.
 - The documentation build, `mkdocs build --strict`.
 - The base recipe hash check.
+- The extension script check, which fails when a `coldfront--*.sql` script
+  that the latest release shipped has changed, because a database on that
+  release reaches a later version only through a new upgrade script.
 - The pg_regress unit tests.
 - The full user journey on one representative cell: PostgreSQL 18, vanilla,
   tiered mode, and the `s3` backend.
@@ -129,7 +132,7 @@ the user journey in every combination of the following dimensions:
 
 | Dimension | Values |
 |---|---|
-| PostgreSQL version | 16, 17, and 18 |
+| PostgreSQL version | 16, 17, 18, and 19 |
 | Topology | vanilla (a single node) and mesh (three Spock nodes) |
 | Operating mode | tiered and decoupled |
 | Role | primary and standby |

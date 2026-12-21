@@ -5,21 +5,22 @@
 # Tag-driven. A pushed v* tag builds and publishes, in one GitHub Actions run:
 #   1. GoReleaser: the Go binaries (archiver, partitioner, compactor) + the
 #      GitHub release, and uploads the linux tarballs as a workflow artifact.
-#   2. Native RPM/DEB packages for five components, across PG 16/17/18 and
+#   2. Native RPM/DEB packages for five components, across PG 16/17/18/19 and
 #      el9/el10 + jammy/noble/bookworm/trixie, amd64 + arm64:
 #        * packaging/coldfront-bin  — the Go tools (PG-independent, per-arch)
 #        * packaging/coldfront      — the coldfront PG extension (per PG major)
-#        * packaging/pg_duckdb                  — pg_duckdb 1.5.4 (per PG major)
+#        * packaging/pg_duckdb                  — pg_duckdb 1.2.3 (per PG major)
 #        * packaging/coldfront-duckdb-extensions — patched iceberg/avro/azure/
 #          postgres_scanner .duckdb_extension.
 #        * packaging/lakekeeper — Apache Iceberg REST Catalog, prebuilt binary
 #          (PG-independent, per-arch; needs glibc >= 2.34).
-#      pg_duckdb + duckdb-extensions keep their own version (1.5.4), lakekeeper
-#      its own (0.15.1); coldfront-bin + the extension track the release tag.
+#      pg_duckdb keeps its own version (1:1.2.3), duckdb-extensions the DuckDB
+#      version (2.0.1), lakekeeper its own (0.15.1); coldfront-bin + the
+#      extension track the release tag.
 #
 #      The duckdb-extensions are BUILD-ONCE per arch: build-duckdb-ext compiles
 #      them a single time on manylinux_2_28 (glibc 2.28 baseline → portable to
-#      every supported distro), verify-duckdb-ext then LOADs all four in the real
+#      every supported distro), verify-duckdb-ext then LOADs each one in the real
 #      DuckDB engine on every distro as a gate, and the per-distro package-ext-*
 #      cells only repackage those verified binaries (no recompile).
 #   3. Push RPMs to dnf.pgedge.com and DEBs to apt.pgedge.com, back up to S3,
@@ -205,7 +206,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                pg: ['16', '17', '18']
+                pg: ['16', '17', '18', '19']
         steps:
             - name: Checkout
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -264,21 +265,21 @@ jobs:
                   git clone --depth 1 \
                       "https://x-access-token:${TOKEN}@github.com/pgEdge/pgedge-detect-build-matrix.git" \
                       ".github/actions/pgedge-detect-build-matrix"
-            - name: Detect — pg_duckdb (PG 16/17/18)
+            - name: Detect — pg_duckdb (PG 16/17/18/19)
               id: pgduckdb
               uses: ./.github/actions/pgedge-detect-build-matrix
               with:
                   component_name: packaging/pg_duckdb
-                  pg_versions: '16,17,18'
+                  pg_versions: '16,17,18,19'
                   archs: '["amd64","arm64"]'
                   rpm_images: ${{ env.RPM_IMAGES }}
                   deb_images: ${{ env.DEB_IMAGES }}
-            - name: Detect — coldfront extension (PG 16/17/18)
+            - name: Detect — coldfront extension (PG 16/17/18/19)
               id: coldfront
               uses: ./.github/actions/pgedge-detect-build-matrix
               with:
                   component_name: packaging/coldfront
-                  pg_versions: '16,17,18'
+                  pg_versions: '16,17,18,19'
                   archs: '["amd64","arm64"]'
                   rpm_images: ${{ env.RPM_IMAGES }}
                   deb_images: ${{ env.DEB_IMAGES }}
@@ -324,8 +325,9 @@ jobs:
                   set -euo pipefail
                   # Tag a component's cells with component_name + component_version.
                   # pg_duckdb + duckdb-extensions keep their own version (empty ->
-                  # common.sh default, the DuckDB version); coldfront-bin + the
-                  # extension take the release tag.
+                  # their common.sh default: pg_duckdb's own release for
+                  # pg_duckdb, the DuckDB version for the extensions);
+                  # coldfront-bin + the extension take the release tag.
                   tag_cells() {  # <matrix-json> <component_name> <version>
                       jq -c --arg c "$2" --arg v "$3" \
                         '[.include[] | . + {component_name:$c, component_version:$v}]' <<<"$1"
@@ -411,7 +413,7 @@ jobs:
                   retention-days: 7
 
     # =========================================================================
-    # GATE: load all four extensions in the real DuckDB engine on EVERY supported
+    # GATE: load every extension in the real DuckDB engine on EVERY supported
     # distro (per arch). A clean LOAD proves every dependency — system libs and the
     # DuckDB ABI — resolves. Packaging waits on this; if any distro fails to load,
     # the extensions are not published.
@@ -446,22 +448,22 @@ jobs:
                   CLI_ARCH: ${{ matrix.arch == 'arm64' && 'arm64' || 'amd64' }}
               run: |
                   set -uo pipefail
-                  CLI_URL="https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb_cli-linux-${CLI_ARCH}.zip"
+                  CLI_URL="https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb-cli-linux-${CLI_ARCH}.tar.gz"
                   echo "Engine CLI: $CLI_URL"
                   pass=0; fail=0
                   for img in $(jq -r '.[]' <<<"$RPM_IMAGES") $(jq -r '.[]' <<<"$DEB_IMAGES"); do
                       echo "###### $img ######"
                       cid=$(docker run -d -v "$PWD/ext:/ext:ro" "$img" sleep 600) || { echo "  run failed"; fail=$((fail+1)); continue; }
                       docker exec "$cid" bash -c '
-                          if command -v dnf >/dev/null 2>&1; then dnf install -y --setopt=install_weak_deps=False libstdc++ unzip tar >/dev/null 2>&1;
-                          else export DEBIAN_FRONTEND=noninteractive; apt-get update >/dev/null 2>&1; apt-get install -y libstdc++6 unzip ca-certificates curl >/dev/null 2>&1; fi'
+                          if command -v dnf >/dev/null 2>&1; then dnf install -y --setopt=install_weak_deps=False libstdc++ gzip tar >/dev/null 2>&1;
+                          else export DEBIAN_FRONTEND=noninteractive; apt-get update >/dev/null 2>&1; apt-get install -y libstdc++6 gzip tar ca-certificates curl >/dev/null 2>&1; fi'
                       docker exec -e CLI_URL="$CLI_URL" "$cid" bash -c '
                           cd /root
-                          curl -sSL -o cli.zip "$CLI_URL" && unzip -o -q cli.zip && chmod +x ./duckdb || { echo "  CLI fetch failed"; exit 3; }
+                          curl -sSL -o cli.tar.gz "$CLI_URL" && tar xzf cli.tar.gz && chmod +x ./duckdb || { echo "  CLI fetch failed"; exit 3; }
                           # allow_unsigned_extensions is a STARTUP setting -> -unsigned flag.
                           # Load in dependency order (iceberg needs avro registered first).
-                          out=$(./duckdb -unsigned -c "LOAD '"'"'/ext/avro.duckdb_extension'"'"'; LOAD '"'"'/ext/iceberg.duckdb_extension'"'"'; LOAD '"'"'/ext/azure.duckdb_extension'"'"'; LOAD '"'"'/ext/postgres_scanner.duckdb_extension'"'"'; SELECT '"'"'ALL_LOADED'"'"';" 2>&1)
-                          if echo "$out" | grep -q ALL_LOADED; then echo "  ==> all 4 loaded"; exit 0
+                          out=$(./duckdb -unsigned -c "LOAD '"'"'/ext/httpfs.duckdb_extension'"'"'; LOAD '"'"'/ext/avro.duckdb_extension'"'"'; LOAD '"'"'/ext/iceberg.duckdb_extension'"'"'; LOAD '"'"'/ext/azure.duckdb_extension'"'"'; LOAD '"'"'/ext/postgres_scanner.duckdb_extension'"'"'; SELECT '"'"'ALL_LOADED'"'"';" 2>&1)
+                          if echo "$out" | grep -q ALL_LOADED; then echo "  ==> all loaded"; exit 0
                           else echo "  ==> LOAD FAILED"; echo "$out" | sed "s/^/      /" | head -10; exit 1; fi
                       ' && { echo "  PASS: $img"; pass=$((pass+1)); } || { echo "  FAIL: $img"; fail=$((fail+1)); }
                       docker rm -f "$cid" >/dev/null 2>&1

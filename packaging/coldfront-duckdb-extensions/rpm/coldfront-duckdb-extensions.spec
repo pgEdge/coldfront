@@ -25,7 +25,8 @@ azure, and postgres_scanner — built against DuckDB v%{duckdb_version} and
 carrying ColdFront's bakery-aware-commit-refresh and interop patches. They are
 loaded by pg_duckdb; point duckdb.extension_directory at %{extdir} (see the
 installed config sample) so pg_duckdb loads these instead of downloading the
-unpatched upstream builds.
+unpatched upstream builds. The package also installs DuckDB's httpfs extension,
+which pg_duckdb loads as an extension file.
 
 %prep
 # build-rpm.sh's tarball already has a %{sname}-%{version}/ wrapping dir, so a
@@ -46,7 +47,7 @@ gpg --armor --detach-sign --local-user "$KEY_ID" --output %{_builddir}/%{sname}-
 # Version (which may carry a pre-release pretag).
 extdir_full="%{buildroot}%{extdir}/v%{duckdb_version}/%{duckdb_platform}"
 mkdir -p "$extdir_full"
-for e in iceberg avro azure postgres_scanner; do
+for e in iceberg avro azure postgres_scanner httpfs; do
     install -m 0644 "${e}.duckdb_extension" "$extdir_full/${e}.duckdb_extension"
 done
 install -D -m 0644 %{sname}.conf.sample %{buildroot}%{_datadir}/pgedge-%{sname}/%{sname}.conf.sample
@@ -61,6 +62,7 @@ install -D -m 0644 %{sname}-sbom.json.asc %{buildroot}%{_datadir}/pgedge-%{sname
 %{extdir}/v%{duckdb_version}/%{duckdb_platform}/avro.duckdb_extension
 %{extdir}/v%{duckdb_version}/%{duckdb_platform}/azure.duckdb_extension
 %{extdir}/v%{duckdb_version}/%{duckdb_platform}/postgres_scanner.duckdb_extension
+%{extdir}/v%{duckdb_version}/%{duckdb_platform}/httpfs.duckdb_extension
 %{_datadir}/pgedge-%{sname}/%{sname}.conf.sample
 %{_datadir}/pgedge-%{sname}/%{sname}-sbom.json
 %{_datadir}/pgedge-%{sname}/%{sname}-sbom.json.asc

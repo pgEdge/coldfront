@@ -92,9 +92,10 @@ BOOLEAN
 [ Rows: 0]
 
 
-NOTICE:  result: Success	
-BOOLEAN	
-[ Rows: 0]
+NOTICE:  result: rowcount	
+BIGINT	
+[ Rows: 1]
+-1
 
 
 NOTICE:  result: Count	
@@ -213,11 +214,11 @@ SELECT count(*) FILTER (WHERE x = 42) AS rows_matched, count(*) AS cold_rows
 RESET DateStyle;
 RESET IntervalStyle;
 RESET extra_float_digits;
--- The interval shape is the one DuckDB 1.5.4 reads. When its INTERVAL cast
+-- The interval shape is the one DuckDB 2.0.1 reads. When its INTERVAL cast
 -- takes an ISO 8601 duration, this stops failing and the shape can become
 -- ISO 8601.
 SELECT duckdb.raw_query('SELECT ''PT2H''::INTERVAL');
 ERROR:  (PGDuckDB/pgduckdb_raw_query_cpp) Conversion Error: Could not convert string 'PT2H' to INTERVAL
 
 LINE 1: SELECT 'PT2H'::INTERVAL
-                     ^
+                     ^^^^^^^^^^

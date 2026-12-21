@@ -326,27 +326,24 @@ difference either way.
 
 ## Layout
 
-Three table properties are set at `CREATE TABLE`. The following table shows
+Four table properties are set at `CREATE TABLE`. The following table shows
 each property, its value, and what reads it:
 
 | Property | Value | Read by |
 |---|---|---|
 | `write.parquet.row-group-limit` | `2048` | iceberg-go |
+| `write.parquet.row-group-size` | `2048` | DuckDB writes |
 | `write.target-file-size-bytes` | `536870912`, unpartitioned only | DuckDB writes and the compactor |
 | `coldfront.sort-key` | the cluster column, then the primary key on a tiered table (the cluster column alone on a decoupled one) | the compactor |
 
 Row groups are the pruning granularity: the Parquet reader skips a row group
 whose statistics cannot match the filter. The two writers each read one
-row-group property and ignore the other. iceberg-go honors the 2048-row limit,
-so a compacted file's groups hold a median of one cluster. DuckDB ignores
-`write.parquet.row-group-limit`. It honors `write.parquet.row-group-size`, a
-row count ColdFront does not set, and it refuses every write to a table that
-sets `write.parquet.row-group-size-bytes`
-(`ROW_GROUP_SIZE_BYTES does not work while preserving insertion order` when
-unpartitioned, and a not-supported error when partitioned), so that property is
-not set either: a DuckDB write emits its own row groups of up to 122,880 rows,
-each a contiguous slice of the ordered stream, and compaction is what cuts them
-down.
+row-group property and ignore the other, so ColdFront sets both to 2048 rows.
+iceberg-go honors `write.parquet.row-group-limit`, so a compacted file's groups
+hold a median of one cluster. DuckDB honors `write.parquet.row-group-size`, and
+without it would cut a row group only at 128 MB. A DuckDB write emits its rows
+in cluster order, so each of its 2048-row groups is a contiguous slice of the
+ordered stream and prunes before compaction rewrites the file.
 
 The file target is large because on object storage every file a query touches
 is a billed round trip. A partitioned table (every tiered table, and a

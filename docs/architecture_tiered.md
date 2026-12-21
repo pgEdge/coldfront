@@ -18,7 +18,7 @@ catalog, the object store, and the archiver:
 
 ```text
 ┌──────────────────────────────────────────────────────────┐
-│  PostgreSQL 16/17/18 + pg_duckdb + coldfront extensions   │
+│  PostgreSQL 16/17/18/19 + pg_duckdb + coldfront extensions│
 │                                                           │
 │  _events (renamed partitioned table, hot data)            │
 │  ├── p_2026_03  (hot, native heap)                        │
@@ -453,20 +453,19 @@ instead of landing in the wrong one. A `WHEN NOT MATCHED BY SOURCE` action
 other tier's rows match no source row either. A cold `INSERT` action must give
 every identity or defaulted column a value, as DuckDB can draw neither, and
 loses its `OVERRIDING` clause, which DuckDB does not know; duckdb-iceberg runs
-one `UPDATE` or `DELETE` action per statement and no `RETURNING`. A `MERGE`
-that sets the partition column is refused in favour of an `UPDATE`, whose
-cross-tier move replays a single-relation `WHERE` per tier, and so is one on a
-table with a clustered vector column, whose rows the `INSERT`, `UPDATE` and
-`DELETE` rewrites assign to clusters. A `MERGE` nested in a `WITH` entry takes
-the path of a nested `UPDATE` or `DELETE`: a hot one is the entry's body and
-keeps `RETURNING`, a cold one is the anchor `UPDATE` that runs the DuckDB
-write. When a statement gives the view no alias, the deparser qualifies its
-columns by the view's name, so the retargeted relation takes that name as its
-alias; an `UPDATE … FROM`, a `DELETE … USING` and a correlated sub-select
-are handled the same way. The hook deparses the statement under ISO dates,
-PostgreSQL's verbose interval style, the one interval spelling DuckDB reads
-whatever the signs of an interval's fields, and floats at full precision, so a
-literal reads the same in DuckDB whatever the session's `DateStyle`,
+no `RETURNING`. A `MERGE` that sets the partition column is refused in favour
+of an `UPDATE`, whose cross-tier move replays a single-relation `WHERE` per
+tier, and so is one on a table with a clustered vector column, whose rows the
+`INSERT`, `UPDATE` and `DELETE` rewrites assign to clusters. A `MERGE` nested
+in a `WITH` entry takes the path of a nested `UPDATE` or `DELETE`: a hot one is
+the entry's body and keeps `RETURNING`, a cold one is the anchor `UPDATE` that
+runs the DuckDB write. When a statement gives the view no alias, the deparser
+qualifies its columns by the view's name, so the retargeted relation takes that
+name as its alias; an `UPDATE … FROM`, a `DELETE … USING` and a correlated
+sub-select are handled the same way. The hook deparses the statement under ISO
+dates, PostgreSQL's verbose interval style, the one interval spelling DuckDB
+reads whatever the signs of an interval's fields, and floats at full precision,
+so a literal reads the same in DuckDB whatever the session's `DateStyle`,
 `IntervalStyle` and `extra_float_digits`. A constant whose PostgreSQL text
 DuckDB reads as another value, a `bytea`, a `numeric` with no typmod or an
 array, goes in a form that DuckDB reads as the same value.
@@ -728,14 +727,12 @@ on a month's start keeps that month's manifests (`ts < '2026-07-01'` reads as
 "up to and including July"); the files inside them are still skipped on their
 own statistics. The `month` or `day` of a `timestamptz` is its UTC month or
 day, on write and on read, whatever the session's time zone. Data files sit
-under `data/month_ts_<n>=<months since 1970>/`, or
-`data/identity_region_<n>=<value>/month_ts_<n>=…/` for a two-level table
-(beside a transform, the engine names the identity term by its spec field
-rather than the bare column); the path is opaque to readers, and iceberg-go's
-rewrites use the same field name with its own value format. Within a partition,
-each file's `min(ts)/max(ts)` statistics prune as well. Retention `DELETE`s and
-the wipe are position deletes, so partitioning makes reads skip months; it does
-not make deletes less expensive.
+under `data/ts_month=<YYYY-MM>/`, or `data/region=<value>/ts_month=…/` for a
+two-level table; the path is opaque to readers, and iceberg-go's rewrites use
+the same field names. Within a partition, each file's `min(ts)/max(ts)`
+statistics prune as well. Retention `DELETE`s and the wipe are position
+deletes, so partitioning makes reads skip months; it does not make deletes less
+expensive.
 
 ## Tiered-Specific Limitations
 

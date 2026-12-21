@@ -1,5 +1,5 @@
 # Parameterized single-node ("vanilla") stack for the CI matrix. The db builds the
-# DuckDB 1.5.x app image (docker/Dockerfile.duckdb15, FROM the prebuilt
+# DuckDB 2.0.1 app image (docker/Dockerfile.duckdb15, FROM the prebuilt
 # coldfront-duckdb-base) for any PG major and configures itself via env
 # (entrypoint), not -c flags. Select the PG major with the PG_MAJOR env var:
 #

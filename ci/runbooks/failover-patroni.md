@@ -61,13 +61,13 @@ two callbacks together run the script on every start. Patroni also kills a
 callback that is still running when the next one fires, so the
 `on_role_change` run on a promotion replaces an `on_start` run that the
 promotion cut short. The script waits until the server accepts
-connections, writes the file only when it is absent, and ignores the arguments
-Patroni passes. It connects through the libpq environment (`PGHOST`, `PGUSER`,
+connections, writes the file from the row, and ignores the arguments Patroni
+passes. It connects through the libpq environment (`PGHOST`, `PGUSER`,
 `PGDATABASE`), so name a superuser and the database that holds the coldfront
 extension, as the example does. Outside the ColdFront image, install the script
 from [`docker/coldfront-materialize-secret.sh`](../../docker/coldfront-materialize-secret.sh).
 
-Because the script leaves an existing file alone, run
+Because the script runs only when Patroni starts or promotes PostgreSQL, run
 `SELECT coldfront.materialize_storage_secret();` on each replica after the
 `coldfront.storage_secret` row changes on the primary; for a switch to vended
 credentials, the function also removes the old file. A session reads the

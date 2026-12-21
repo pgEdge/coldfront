@@ -16,17 +16,21 @@ PER_PG_VERSION=true
 export PG_VERSION="${PG_VERSION:-17.7}"
 export PG_MAJOR_VERSION="${PG_VERSION%%.*}"
 
-# pg_duckdb pinned to the merged PR #1025 commit (DuckDB 1.5.4). No released
-# pg_duckdb tag carries 1.5.x; this commit pins its duckdb submodule to v1.5.4.
-# This is an UPSTREAM pin, independent of the ColdFront release tag — do NOT
-# derive it from COMPONENT_BRANCH (the builder-action always sets that to the
-# ColdFront tag, which is not a pg_duckdb ref). Override only via PG_DUCKDB_COMMIT.
+# pg_duckdb pinned to the v1.2.3 release commit, whose duckdb submodule is the
+# v2.0.1 tag. This is an UPSTREAM pin, independent of the ColdFront release tag —
+# do NOT derive it from COMPONENT_BRANCH (the builder-action always sets that to
+# the ColdFront tag, which is not a pg_duckdb ref). Override only via
+# PG_DUCKDB_COMMIT.
 export PG_DUCKDB_REPO="https://github.com/duckdb/pg_duckdb"
-export PG_DUCKDB_COMMIT="${PG_DUCKDB_COMMIT:-c04e6a2dcf4e999abb921da1ba2f8335dad644e0}"
-export PG_DUCKDB_VERSION="${COMPONENT_VERSION:-1.5.4}"
+export PG_DUCKDB_COMMIT="${PG_DUCKDB_COMMIT:-b4ef0b46f024fddbf537d744bff7ebc73a497047}"
+export PG_DUCKDB_VERSION="${COMPONENT_VERSION:-1.2.3}"
 export PG_DUCKDB_BUILDNUM="${COMPONENT_BUILDNUM:-1}"
+# The package epoch. ColdFront v1.0.0 and earlier shipped this package as
+# 1.5.4, the DuckDB version, so pg_duckdb's own version needs epoch 1 to sort
+# above those packages on upgrade. An epoch never goes down.
+export PG_DUCKDB_EPOCH=1
 
-# libcurl built from source and BUNDLED in the package. DuckDB 1.5.4 httpfs links
+# libcurl built from source and BUNDLED in the package. DuckDB's httpfs links
 # CURLSSLOPT_AUTO_CLIENT_CERT (curl >= 7.77); el9 ships 7.76 and debian bullseye
 # 7.74, so the system curl can't resolve pg_duckdb.so's symbols at load. 8.12.0
 # also fixes CVE-2025-0665. Installed into the PG libdir with a $ORIGIN RUNPATH

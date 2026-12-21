@@ -79,7 +79,7 @@ ERROR:  (PGDuckDB/pgduckdb_raw_query_cpp) Catalog Error: Type with name vector d
 Did you mean "dec"?
 
 LINE 1:  SELECT NULL::vector 
-                      ^
+                      ^^^^^^
 SELECT duckdb.raw_query($$ SELECT NULL::timestamp $$);
  raw_query 
 -----------

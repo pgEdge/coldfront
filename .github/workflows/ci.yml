@@ -11,7 +11,7 @@ name: CI
 #           what run-ci-local.sh runs.
 #
 #   full  — nightly + on-demand (workflow_dispatch). ci/matrix.sh --full across
-#           PG{16,17,18} (fanned over parallel runners via PG_ONLY) ×
+#           PG{16,17,18,19} (fanned over parallel runners via PG_ONLY) ×
 #           {vanilla,mesh} × {tiered,decoupled} × {primary,standby}.
 #
 # GATING POLICY (identical here and locally, enforced by ci/matrix.sh
@@ -79,7 +79,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: ['18', '17', '16']
+        pg: ['18', '19', '17', '16']
     env:
       # Restrict the matrix drive loop to this runner's PG major (fan-out).
       PG_ONLY: ${{ matrix.pg }}

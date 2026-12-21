@@ -1,6 +1,7 @@
-# ColdFront DuckDB 1.5.x base image: the stable layer, libcurl 8.12.0, pg_duckdb
-# (DuckDB 1.5.4, patched), the patched duckdb-iceberg extensions (iceberg,
-# avro, azure and postgres_scanner from v1.5-variegata), pgvector, and the
+# ColdFront DuckDB 2.0.1 base image: the stable layer, libcurl 8.12.0, pg_duckdb
+# 1.2.3 (DuckDB 2.0.1, patched), DuckDB's httpfs extension, the patched
+# duckdb-iceberg extensions (iceberg, avro, azure and postgres_scanner at the
+# refs DuckDB v2.0.1 pins), pgvector, and the
 # PostgreSQL devel headers the coldfront extension is compiled against. The
 # coldfront extension is not in it: docker/Dockerfile.duckdb15 (the app build)
 # does FROM this image and adds it. The base-image workflow
@@ -51,8 +52,9 @@ ARG TARGETARCH=amd64
 FROM ghcr.io/pgedge/pgedge-postgres:16.16-spock5.0.15-minimal-1 AS pgedge-16
 FROM ghcr.io/pgedge/pgedge-postgres:17.12-spock5.0.15-minimal-1 AS pgedge-17
 FROM ghcr.io/pgedge/pgedge-postgres:18.7-spock5.0.15-minimal-1  AS pgedge-18
+FROM ghcr.io/pgedge/pgedge-postgres:19.0-spock5.0.15-minimal-1  AS pgedge-19
 
-# ─── build stage: libcurl 8.12 + pg_duckdb (DuckDB 1.5.4, patched) ───────────────
+# ─── build stage: libcurl 8.12 + pg_duckdb 1.2.3 (DuckDB 2.0.1, patched) ─────────
 FROM pgedge-${PG_MAJOR} AS build
 ARG PG_MAJOR
 USER root
@@ -73,8 +75,9 @@ RUN --mount=type=secret,id=repo_client_crt,required=true \
 ENV PATH=/usr/pgsql-${PG_MAJOR}/bin:$PATH
 ENV PG_CONFIG=/usr/pgsql-${PG_MAJOR}/bin/pg_config
 
-# libcurl 8.12.0, built from source because DuckDB 1.5.4 httpfs needs curl 7.77
-# or later at compile time (its CMake does find_package(CURL REQUIRED) and
+# libcurl 8.12.0, built from source because DuckDB's httpfs (f71cfdb4, the
+# v2.0.1 pin) needs curl 7.77 or later at compile time (its CMake does
+# find_package(CURL REQUIRED) and
 # curl_client.cpp uses CURLSSLOPT_AUTO_CLIENT_CERT) and the pgEdge base ships
 # 7.76.1. It is the runtime client as well: coldfront.ensure_attached sets
 # httpfs_client_implementation = 'curl' with httpfs_connection_caching on, so a
@@ -89,12 +92,11 @@ RUN wget -q https://curl.se/download/curl-8.12.0.tar.gz && tar xf curl-8.12.0.ta
         --without-libpsl --without-libssh2 --without-nghttp2 --without-brotli --without-zstd \
  && make -j"$(nproc)" && make install && ldconfig
 
-# pg_duckdb at c04e6a2 (DuckDB 1.5.4): no released pg_duckdb tag has 1.5.x, and
-# this commit pins its duckdb submodule to the v1.5.4 tag.
+# pg_duckdb v1.2.3, whose duckdb submodule is the v2.0.1 tag.
 WORKDIR /build
 RUN git clone https://github.com/duckdb/pg_duckdb /build/pg_duckdb \
  && cd /build/pg_duckdb \
- && git checkout c04e6a2dcf4e999abb921da1ba2f8335dad644e0 \
+ && git checkout b4ef0b46f024fddbf537d744bff7ebc73a497047 \
  && git submodule update --init --recursive
 # The EXTRACT field-quoting patch: pg_duckdb's vendored ruleutils copies quote
 # the field name of EXTRACT(field FROM x) when they deparse a query for DuckDB,
@@ -103,13 +105,6 @@ COPY docker/pg_duckdb-extract-field-quoting.patch /tmp/pg_duckdb-extract-field-q
 RUN cd /build/pg_duckdb \
  && git apply --check /tmp/pg_duckdb-extract-field-quoting.patch \
  && git apply        /tmp/pg_duckdb-extract-field-quoting.patch
-
-# CVE-2026-111497: DuckDB v1.5.4 vendors brotli 1.1.0, whose decoder its Parquet
-# reader runs on every BROTLI page. The patch ports brotli 1.1.1's fix (see its
-# header); git apply --check fails the build loudly on patch rot.
-COPY docker/duckdb-brotli-block-switch-v15.patch /tmp/duckdb-brotli-v15.patch
-RUN git -C /build/pg_duckdb/third_party/duckdb apply --check /tmp/duckdb-brotli-v15.patch \
- && git -C /build/pg_duckdb/third_party/duckdb apply         /tmp/duckdb-brotli-v15.patch
 
 # pgEdge propagates -fexcess-precision=standard into CXXFLAGS, which gcc rejects
 # for C++. Strip it after PGXS is included (no-op if absent).
@@ -127,9 +122,10 @@ FROM --platform=linux/arm64 quay.io/pypa/manylinux_2_28_aarch64 AS manylinux-arm
 ARG TARGETARCH
 FROM manylinux-${TARGETARCH} AS manylinux-base
 
-# ─── iceberg-builder stage: iceberg + avro + azure (DuckDB 1.5.x ABI, PATCHED) ──
+# ─── iceberg-builder stage: iceberg + avro + azure (DuckDB 2.0.1 ABI, PATCHED) ──
 FROM manylinux-base AS iceberg-builder
-ARG ICEBERG_REF=5edc45f0
+ARG ICEBERG_REF=f979b5b28a044c49c38a26636ac01bc1f7047fa5
+ARG VCPKG_REF=cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3
 # libasan/libubsan: the extension_configuration phase builds a Debug
 # duckdb_platform_binary that links AddressSanitizer. perl-Time-Piece:
 # openssl-from-source (vcpkg) Configure needs it. See DUCKDB_1.5_PATCHED.md.
@@ -140,74 +136,52 @@ RUN dnf install -y --setopt=install_weak_deps=False \
         flex bison \
     && dnf clean all
 WORKDIR /build
-# ICEBERG_REF is the extension code the seven patches target (kept fixed so they
-# apply unchanged). Its duckdb submodule tracks duckdb main, which drifts off the
-# release, so after init the build replaces that submodule with the v1.5.4 tag,
-# the engine pg_duckdb links, and builds the extension against it.
+# ICEBERG_REF is the duckdb-iceberg commit DuckDB v2.0.1 pins
+# (.github/config/extensions/iceberg.cmake), which the three patches target,
+# fetched by its full id. Its duckdb submodule tracks duckdb main, which drifts
+# off the release, so after init the build replaces that submodule with the
+# v2.0.1 tag, the engine pg_duckdb links, and builds the extension against it.
+# VCPKG_REF is the vcpkg commit DuckDB v2.0.1's CI and duckdb-iceberg's
+# builtin-baseline use: duckdb-postgres's overlay ports include ports from the
+# vcpkg checkout, so a newer checkout fails their download hashes.
 RUN git clone --filter=blob:none --no-checkout https://github.com/duckdb/duckdb-iceberg \
- && git -C duckdb-iceberg fetch --depth 80 origin v1.5-variegata \
+ && git -C duckdb-iceberg fetch --depth 1 origin ${ICEBERG_REF} \
  && git -C duckdb-iceberg checkout ${ICEBERG_REF} \
  && git -C duckdb-iceberg submodule update --init --recursive --depth 1 --jobs 8 \
  && rm -rf duckdb-iceberg/duckdb \
- && git clone --depth 1 --branch v1.5.4 --recurse-submodules https://github.com/duckdb/duckdb duckdb-iceberg/duckdb \
+ && git clone --depth 1 --branch v2.0.1 --recurse-submodules https://github.com/duckdb/duckdb duckdb-iceberg/duckdb \
  && git clone https://github.com/microsoft/vcpkg /build/vcpkg \
+ && git -C /build/vcpkg checkout ${VCPKG_REF} \
  && /build/vcpkg/bootstrap-vcpkg.sh -disableMetrics
-COPY docker/iceberg-azure-extension-config-v15.cmake /build/duckdb-iceberg/extension_config.cmake
+COPY docker/iceberg-azure-extension-config-v20.cmake /build/duckdb-iceberg/extension_config.cmake
 # The bakery-aware commit-refresh patch: coldfront's no-409 guarantee for
-# concurrent cold writers, and the as-of-start rewind that lets writers queued
-# behind the first commit into a never-written table proceed. Each patch is
-# checked with git apply --check before it is applied, so a patch that does not
-# apply fails the build instead of the image shipping stock iceberg (which fails
-# with HTTP 409 under concurrent writers). See the patch header.
-COPY docker/iceberg-bakery-aware-commit-refresh-v15.patch /tmp/iceberg-bakery-v15.patch
+# concurrent cold writers. Each patch is checked with git apply --check before
+# it is applied, so a patch that does not apply fails the build instead of the
+# image shipping stock iceberg (whose first commit attempt fails with HTTP 409
+# under concurrent writers). See the patch header.
+COPY docker/iceberg-bakery-aware-commit-refresh-v20.patch /tmp/iceberg-bakery-v20.patch
 # The manifest-list format-version interop patch adds the spec-optional
 # "format-version" key to the manifest-list Avro metadata, so strict Apache
 # readers (iceberg-go, the coldfront compactor) parse the entries as v2 instead
-# of defaulting to v1 and rejecting the v2 manifest files. Inert to pg_duckdb
-# reads (its ManifestListReader takes the version from the table metadata, not
-# this key). See the patch header.
-COPY docker/iceberg-manifest-list-format-version-v15.patch /tmp/iceberg-mlist-fmtver-v15.patch
+# of defaulting to v1 and rejecting the v2 manifest files. See the patch header.
+COPY docker/iceberg-manifest-list-format-version-v20.patch /tmp/iceberg-mlist-fmtver-v20.patch
 # The data-file file_format interop patch upper-cases the data-file file_format
 # in the manifest (the spec enum is PARQUET, duckdb writes "parquet"); strict
-# readers (iceberg-go's compaction scan) match it case-sensitively. Inert to
-# pg_duckdb reads (the reader stores it verbatim; ducklake lowercases). See the
+# readers (iceberg-go's compaction scan) match it case-sensitively. See the
 # patch header.
-COPY docker/iceberg-data-file-format-v15.patch /tmp/iceberg-fileformat-v15.patch
-# TIMESTAMPTZ transform patch, a port of upstream d3c3348271, which is on main
-# only: year/month/day/hour of a TIMESTAMPTZ partition column are computed on
-# the UTC instant, as the Iceberg spec, duckdb-iceberg's own pruning and
-# iceberg-go take them, not in the session's time zone. See the patch header.
-COPY docker/iceberg-timestamptz-utc-transforms-v15.patch /tmp/iceberg-tstz-utc-v15.patch
-# Schema id patch, a port of upstream c1cfe2ef, which is on main only: a new
-# table schema is numbered one above the highest schema id in the metadata, not
-# above the current schema's, so a column change after a DROP COLUMN that
-# returned the table to an earlier schema is accepted. See the patch header.
-COPY docker/iceberg-schema-id-allocation-v15.patch /tmp/iceberg-schema-id-v15.patch
-# Vended-secret patch: a repeat bind of a table in one transaction keeps the
-# table's vended storage secret instead of dropping and re-creating it, so a
-# manifest read on another thread never finds the secret missing and goes
-# unsigned to the default endpoint. See the patch header.
-COPY docker/iceberg-vended-secret-keep-v15.patch /tmp/iceberg-vended-secret-v15.patch
-# Manifest-read error patch, a port of upstream 45f323eb, which is on main
-# only: the shared scan state's destructor catches a manifest-read task's error,
-# so a failed read fails the query instead of aborting the backend. See the
-# patch header.
-COPY docker/iceberg-manifest-read-error-v15.patch /tmp/iceberg-manifest-read-v15.patch
+COPY docker/iceberg-data-file-format-v20.patch /tmp/iceberg-fileformat-v20.patch
+# The bytea[] patch types a bytea[] column that postgres_scanner reads through a
+# query pushed down to PostgreSQL. DuckDB's build fetches postgres_scanner and
+# applies .github/patches/extensions/postgres_scanner/ to it (APPLY_PATCHES),
+# failing when a patch does not apply. See the patch header.
+COPY docker/postgres_scanner-bytea-array-v20.patch /build/duckdb-iceberg/duckdb/.github/patches/extensions/postgres_scanner/
 RUN cd /build/duckdb-iceberg \
- && git apply --check /tmp/iceberg-bakery-v15.patch \
- && git apply        /tmp/iceberg-bakery-v15.patch \
- && git apply --check /tmp/iceberg-mlist-fmtver-v15.patch \
- && git apply        /tmp/iceberg-mlist-fmtver-v15.patch \
- && git apply --check /tmp/iceberg-fileformat-v15.patch \
- && git apply        /tmp/iceberg-fileformat-v15.patch \
- && git apply --check /tmp/iceberg-tstz-utc-v15.patch \
- && git apply        /tmp/iceberg-tstz-utc-v15.patch \
- && git apply --check /tmp/iceberg-schema-id-v15.patch \
- && git apply        /tmp/iceberg-schema-id-v15.patch \
- && git apply --check /tmp/iceberg-vended-secret-v15.patch \
- && git apply        /tmp/iceberg-vended-secret-v15.patch \
- && git apply --check /tmp/iceberg-manifest-read-v15.patch \
- && git apply        /tmp/iceberg-manifest-read-v15.patch
+ && git apply --check /tmp/iceberg-bakery-v20.patch \
+ && git apply        /tmp/iceberg-bakery-v20.patch \
+ && git apply --check /tmp/iceberg-mlist-fmtver-v20.patch \
+ && git apply        /tmp/iceberg-mlist-fmtver-v20.patch \
+ && git apply --check /tmp/iceberg-fileformat-v20.patch \
+ && git apply        /tmp/iceberg-fileformat-v20.patch
 # vcpkg triplet is derived from the build arch (uname -m): x86_64→x64-linux,
 # aarch64→arm64-linux. Host and target match here (the stage runs on the target
 # arch, native or emulated), so HOST and TARGET triplets are the same value.
@@ -219,7 +193,7 @@ RUN cd /build/duckdb-iceberg && bash -c 'source /opt/rh/gcc-toolset-*/enable 2>/
     esac; \
     export VCPKG_TOOLCHAIN_PATH=/build/vcpkg/scripts/buildsystems/vcpkg.cmake VCPKG_ROOT=/build/vcpkg \
            VCPKG_TARGET_TRIPLET=$VCPKG_TRIPLET VCPKG_HOST_TRIPLET=$VCPKG_TRIPLET USE_MERGED_VCPKG_MANIFEST=1 \
-           EXT_CONFIG=/build/duckdb-iceberg/extension_config.cmake OVERRIDE_GIT_DESCRIBE=v1.5.4 \
+           EXT_CONFIG=/build/duckdb-iceberg/extension_config.cmake OVERRIDE_GIT_DESCRIBE=v2.0.1 \
            CMAKE_BUILD_PARALLEL_LEVEL=$(nproc); \
     make -j$(nproc) release'
 
@@ -245,10 +219,10 @@ RUN --mount=type=secret,id=repo_client_crt,required=true \
         pgedge-postgresql${PG_MAJOR}-devel openssl; \
     dnf clean all
 
-# pg_duckdb 1.5.4 + bundled libduckdb 1.5.4 + extension SQL/control (NO coldfront)
+# pg_duckdb 1.2.3 + bundled libduckdb 2.0.1 + extension SQL/control (NO coldfront)
 COPY --from=build /out/usr/pgsql-${PG_MAJOR}/lib/             /usr/pgsql-${PG_MAJOR}/lib/
 COPY --from=build /out/usr/pgsql-${PG_MAJOR}/share/extension/ /usr/pgsql-${PG_MAJOR}/share/extension/
-# libcurl 8.12 (DuckDB 1.5.4 httpfs); overwrite the base 7.76.1 so the newer SONAME
+# libcurl 8.12 (DuckDB httpfs); overwrite the base 7.76.1 so the newer SONAME
 # wins. Stage into a clean dir first so the .so.4.x.y glob can't collide with the
 # base's pre-existing libcurl.so.4.* (its minor version tracks curl's libtool
 # version-info, not the release), then install the resolved real file + symlinks.
@@ -257,18 +231,22 @@ RUN realname=$(basename /tmp/curl/libcurl.so.4.*) \
  && cp -f "/tmp/curl/$realname" "/usr/lib64/$realname" && rm -rf /tmp/curl \
  && ln -sf "$realname" /usr/lib64/libcurl.so.4 && ln -sf libcurl.so.4 /usr/lib64/libcurl.so && ldconfig
 
-# iceberg + avro + azure (DuckDB 1.5.x); entrypoint places them under
-# $PGDATA/pg_duckdb/extensions/v1.5.4/<platform>/ (azure cp is conditional).
+# iceberg + avro + azure (DuckDB 2.0.1); entrypoint places them under
+# $PGDATA/pg_duckdb/extensions/v2.0.1/<platform>/ (azure cp is conditional).
 COPY --from=iceberg-builder /build/duckdb-iceberg/build/release/extension/iceberg/iceberg.duckdb_extension                 /opt/coldfront/iceberg/iceberg.duckdb_extension
 COPY --from=iceberg-builder /build/duckdb-iceberg/build/release/extension/avro/avro.duckdb_extension                       /opt/coldfront/iceberg/avro.duckdb_extension
 COPY --from=iceberg-builder /build/duckdb-iceberg/build/release/extension/azure/azure.duckdb_extension                     /opt/coldfront/iceberg/azure.duckdb_extension
 # postgres_scanner (the 'postgres' extension), shipped so install_extension('postgres')
 # resolves it locally and nothing is downloaded at runtime.
 COPY --from=iceberg-builder /build/duckdb-iceberg/build/release/extension/postgres_scanner/postgres_scanner.duckdb_extension /opt/coldfront/iceberg/postgres_scanner.duckdb_extension
+# httpfs, from pg_duckdb's own DuckDB build: pg_duckdb 1.2.3's default build
+# loads it as an extension instead of linking it into libduckdb, and the
+# entrypoint places it with the others, so DuckDB loads this build.
+COPY --from=build /build/pg_duckdb/third_party/duckdb/build/release/extension/httpfs/httpfs.duckdb_extension /opt/coldfront/iceberg/httpfs.duckdb_extension
 # DuckDB's platform string is linux_<arch> with the SAME arch tokens buildx uses
 # (amd64/arm64), so the extension dir is just linux_${TARGETARCH}. The entrypoint
-# places the iceberg/avro/azure extensions under .../v1.5.4/$COLDFRONT_DUCKDB_PLATFORM.
-ENV COLDFRONT_DUCKDB_VERSION=v1.5.4 \
+# places the extensions under .../v2.0.1/$COLDFRONT_DUCKDB_PLATFORM.
+ENV COLDFRONT_DUCKDB_VERSION=v2.0.1 \
     COLDFRONT_DUCKDB_PLATFORM=linux_${TARGETARCH}
 
 RUN mkdir -p /data && chown postgres:postgres /data
@@ -278,7 +256,7 @@ ENV PG_MAJOR=${PG_MAJOR}
 LABEL org.opencontainers.image.title="coldfront-duckdb-base" \
       org.opencontainers.image.vendor="pgEdge" \
       org.opencontainers.image.source="https://github.com/pgEdge/ColdFront" \
-      org.opencontainers.image.description="ColdFront DuckDB 1.5.4 base: pg_duckdb at c04e6a2 with the EXTRACT field-quoting patch, and duckdb-iceberg v1.5-variegata at 5edc45f0 with ColdFront's seven patches."
+      org.opencontainers.image.description="ColdFront DuckDB 2.0.1 base: pg_duckdb 1.2.3 with the EXTRACT field-quoting patch, and duckdb-iceberg at f979b5b2 with ColdFront's three patches."
 
 USER postgres
 # The entrypoint itself is installed by the app layer (docker/Dockerfile.duckdb15).
